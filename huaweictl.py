@@ -12,6 +12,11 @@ Improvements vs original:
 Added in this version:
 - topology_table subcommand: prints a host->router/AP table derived from get_topology()
 - output format option for topology_table: text (default), json, html
+
+Added (hosts):
+- hosts_table subcommand: prints host info derived from /api/system/HostInfo
+  Columns: Hostname, IP, RSSI, Router/AP(parent MAC if topology available)
+  Output format: text (default), json
 """
 
 from __future__ import annotations
@@ -190,6 +195,81 @@ def render_html_table(rows: List[Dict[str, str]], title: str) -> str:
 
 
 # ----------------------------
+# HostInfo (hosts_table) logic
+# ----------------------------
+
+def _s(x: Any, default: str = "-") -> str:
+    if x is None:
+        return default
+    if isinstance(x, str):
+        v = x.strip()
+        return v if v else default
+    return str(x)
+
+
+def _mac_norm(x: Any) -> str:
+    # Minimal normalization for joining HostInfo with topology MACs
+    # - lower-case
+    # - replace '-' with ':'
+    s = _s(x, "")
+    return s.lower().replace("-", ":")
+
+
+def hostinfo_rows(
+    hosts: List[Dict[str, Any]],
+    mac_to_parent: Dict[str, str],
+) -> List[Dict[str, str]]:
+    rows: List[Dict[str, str]] = []
+    for h in hosts:
+        mac = _mac_norm(h.get("MACAddress"))
+        # HostName 在 HostInfo 里比较常用；部分固件可能使用 ActualName
+        host = _s(h.get("HostName") or h.get("ActualName") or h.get("ID"))
+        ip = _s(h.get("IPAddress"))
+        rssi = _s(h.get("rssi"))
+        parent = _s(mac_to_parent.get(mac), "-")
+
+        rows.append(
+            {
+                "host": host,
+                "ip": ip,
+                "rssi": rssi,
+                "parent_router_mac": parent,
+            }
+        )
+
+    rows.sort(key=lambda r: (r["parent_router_mac"], r["ip"], r["host"]))
+    return rows
+
+
+def render_hosts_text_table(rows: List[Dict[str, str]]) -> str:
+    headers = ["Host", "IP", "RSSI", "Router/AP (parent MAC)"]
+    if not rows:
+        return "No devices.\n"
+
+    w0 = max(len(headers[0]), *(len(r["host"]) for r in rows))
+    w1 = max(len(headers[1]), *(len(r["ip"]) for r in rows))
+    w2 = max(len(headers[2]), *(len(r["rssi"]) for r in rows))
+    w3 = max(len(headers[3]), *(len(r["parent_router_mac"]) for r in rows))
+
+    def line() -> str:
+        return f"+-{'-' * w0}-+-{'-' * w1}-+-{'-' * w2}-+-{'-' * w3}-+"
+
+    out = []
+    out.append(line())
+    out.append(
+        f"| {headers[0].ljust(w0)} | {headers[1].ljust(w1)} | {headers[2].ljust(w2)} | {headers[3].ljust(w3)} |"
+    )
+    out.append(line())
+    for r in rows:
+        out.append(
+            f"| {r['host'].ljust(w0)} | {r['ip'].ljust(w1)} | {r['rssi'].ljust(w2)} | {r['parent_router_mac'].ljust(w3)} |"
+        )
+    out.append(line())
+    out.append("")
+    return "\n".join(out)
+
+
+# ----------------------------
 # Existing commands
 # ----------------------------
 
@@ -220,6 +300,30 @@ def cmd_topology_table(router: HuaweiRouter, args: argparse.Namespace) -> int:
 
     # text
     print(render_text_table(rows), end="")
+    return 0
+
+
+def cmd_hosts_table(router: HuaweiRouter, args: argparse.Namespace) -> int:
+    hosts = router.get_hosts_info()
+
+    mac_to_parent: Dict[str, str] = {}
+    if not args.no_topology:
+        topo = router.get_topology()
+        if isinstance(topo, list) and all(isinstance(x, dict) for x in topo):
+            trows = topology_rows(topo)
+            for tr in trows:
+                mac_to_parent[_mac_norm(tr.get("mac"))] = _s(tr.get("parent_router_mac"), "-")
+        else:
+            print("WARN: topology response is not a list of objects; parent router will be '-'", file=sys.stderr)
+
+    rows = hostinfo_rows(hosts, mac_to_parent)
+
+    if args.format == "json":
+        payload = {"router": args.router, "count": len(rows), "rows": rows}
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    print(render_hosts_text_table(rows), end="")
     return 0
 
 
@@ -378,7 +482,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("get_topology", help="Print topology JSON")
 
-    # New: formatted topology output
+    # Formatted topology output
     s = sub.add_parser("topology_table", help="Print host->router/AP topology as table")
     s.add_argument(
         "-f",
@@ -386,6 +490,21 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["text", "json", "html"],
         default="text",
         help="Output format (default: text)",
+    )
+
+    # New: hosts table from HostInfo
+    s = sub.add_parser("hosts_table", help="Print hosts from /api/system/HostInfo as table")
+    s.add_argument(
+        "-f",
+        "--format",
+        choices=["text", "json"],
+        default="text",
+        help="Output format (default: text)",
+    )
+    s.add_argument(
+        "--no-topology",
+        action="store_true",
+        help="Do not query topology to infer parent router/AP",
     )
 
     sub.add_parser("check_eth_ports", help="Check ethernet ports speed/status")
@@ -442,6 +561,8 @@ def main() -> int:
             return cmd_get_topology(router, args)
         if args.cmd == "topology_table":
             return cmd_topology_table(router, args)
+        if args.cmd == "hosts_table":
+            return cmd_hosts_table(router, args)
         if args.cmd == "check_eth_ports":
             return cmd_check_eth_ports(router, args)
         if args.cmd == "check_repeater_signal":

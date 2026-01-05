@@ -2,7 +2,7 @@
 # coding=utf-8
 
 """
-Huawei router control client.
+Huawei router control library
 
 Changes (SSL support + accept self-signed):
 - Supports both http:// and https:// base URLs
@@ -14,7 +14,7 @@ Changes (SSL support + accept self-signed):
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 import hashlib
 import hmac
@@ -57,6 +57,9 @@ def _normalize_mac(mac: str) -> str:
     return ":".join(parts)
 
 
+WlanFilterEnhance = Union[Dict[str, Any], List[Dict[str, Any]]]
+
+
 class HuaweiRouter:
     """
     Huawei router API client.
@@ -89,13 +92,11 @@ class HuaweiRouter:
                 raise ValueError("scheme must be 'http', 'https', or None")
             self._base_url = f"{scheme}://{hostname}"
         else:
-            # Temporary; will be finalized during fetch_csrf() if auto_https is enabled
             self._base_url = f"https://{hostname}" if auto_https else f"http://{hostname}"
 
         self._session: requests.Session = session or requests.Session()
         self._csrf = Csrf()
 
-        # If user disables verification, silence urllib3 warnings (optional but common)
         if not verify_tls:
             try:
                 import urllib3
@@ -225,20 +226,12 @@ class HuaweiRouter:
     # ----------------------------
 
     def fetch_csrf(self) -> None:
-        """
-        Load /html/index.html to populate CSRF tokens and cookies in the session.
-
-        If auto_https=True and scheme was not forced, try HTTPS first; on failure, try HTTP.
-        This avoids redirect-based SSL verification errors when the router actually uses HTTPS.
-        """
         last_err: Optional[Exception] = None
 
         candidates = [self._base_url]
         if self._auto_https:
-            # Ensure both schemes are attempted when scheme wasn't forced
             https_url = f"https://{self._hostname}"
             http_url = f"http://{self._hostname}"
-            # Try https first
             candidates = [https_url, http_url]
 
         for base in candidates:
@@ -249,15 +242,12 @@ class HuaweiRouter:
                     "/html/index.html",
                     json_body=None,
                     expect_json=False,
-                    # avoid scheme-changing redirects hiding the real issue; we want direct success
                     allow_redirects=True,
                 )
                 self._update_csrf_from_html(text)
                 return
             except requests.exceptions.SSLError as e:
                 last_err = e
-                # If verification fails but user wants "accept regardless", they should set verify_tls=False.
-                # However, we still try the next scheme (http) if auto_https is enabled.
                 continue
             except requests.RequestException as e:
                 last_err = e
@@ -269,12 +259,6 @@ class HuaweiRouter:
         raise HuaweiRouterError(f"Failed to fetch CSRF from router using {candidates}: {last_err}")
 
     def login(self, username: str, password: str) -> bool:
-        """
-        Perform nonce/proof login flow.
-        Returns True on success; raises HuaweiRouterError on protocol errors.
-
-        NOTE: To accept self-signed certs over HTTPS, construct with verify_tls=False.
-        """
         self.fetch_csrf()
 
         firstnonce_str = Random.get_random_bytes(32).hex()
@@ -333,6 +317,12 @@ class HuaweiRouter:
     def get_topology(self) -> Any:
         return self._get_json("/api/device/topology")
 
+    def get_hosts_info(self) -> List[Dict[str, Any]]:
+        obj = self._get_json("/api/system/HostInfo")
+        if not isinstance(obj, list) or not all(isinstance(x, dict) for x in obj):
+            raise HuaweiRouterError(f"Unexpected /api/system/HostInfo response: {obj!r}")
+        return obj
+
     def get_wlan_radio(self) -> Dict[str, Any]:
         obj = self._get_json("/api/ntwk/wlanradio")
         if not isinstance(obj, dict):
@@ -368,26 +358,72 @@ class HuaweiRouter:
         self._post_json("/api/ntwk/wlanradio", data)
         return True
 
-    def get_wlan_filter_enhance(self) -> Dict[str, Any]:
+    # ----------------------------
+    # MAC filter (schema-flexible)
+    # ----------------------------
+
+    def get_wlan_filter_enhance(self) -> WlanFilterEnhance:
+        """
+        Firmware variations observed:
+          - dict schema: {"config2g": {...}, "config5g": {...}, ...}
+          - list schema: [{...2.4GHz...}, {...5GHz...}]
+        """
         obj = self._get_json("/api/ntwk/wlanfilterenhance")
-        if not isinstance(obj, dict):
-            raise HuaweiRouterError(f"Unexpected /api/ntwk/wlanfilterenhance response: {obj!r}")
-        return obj
+        if isinstance(obj, dict):
+            return obj
+        if isinstance(obj, list) and all(isinstance(x, dict) for x in obj):
+            return obj
+        raise HuaweiRouterError(f"Unexpected /api/ntwk/wlanfilterenhance response: {obj!r}")
 
     @staticmethod
-    def _upsert_mac_filter_entry(filters: List[Dict[str, Any]], hostname: str, mac: str) -> List[Dict[str, Any]]:
+    def _upsert_mac_list(
+        entries: List[Dict[str, Any]],
+        hostname: str,
+        mac: str,
+    ) -> List[Dict[str, Any]]:
         mac_n = _normalize_mac(mac)
         out: List[Dict[str, Any]] = []
         replaced = False
-        for f in filters or []:
-            if isinstance(f, dict) and _normalize_mac(f.get("MACAddress", "00:00:00:00:00:00")) == mac_n:
-                out.append({"HostName": hostname, "MACAddress": mac_n})
-                replaced = True
-            else:
-                out.append(f)
+        for e in entries or []:
+            if isinstance(e, dict):
+                m = e.get("MACAddress")
+                try:
+                    if isinstance(m, str) and _normalize_mac(m) == mac_n:
+                        out.append({"HostName": hostname, "MACAddress": mac_n})
+                        replaced = True
+                        continue
+                except Exception:
+                    pass
+            out.append(e)
         if not replaced:
             out.append({"HostName": hostname, "MACAddress": mac_n})
         return out
+
+    @staticmethod
+    def _extract_band_lists(band_obj: Dict[str, Any]) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]], str, str]:
+        """
+        Return (blacklist, whitelist, id, freq) from either key style.
+
+        Key styles:
+          - BMacFilters / WMacFilters
+          - BMACAddresses / WMACAddresses
+        """
+        bid = str(band_obj.get("ID", "") or "")
+        freq = str(band_obj.get("FrequencyBand", "") or "")
+
+        b = band_obj.get("BMacFilters")
+        w = band_obj.get("WMacFilters")
+        if not isinstance(b, list):
+            b = band_obj.get("BMACAddresses")
+        if not isinstance(w, list):
+            w = band_obj.get("WMACAddresses")
+
+        b_list = b if isinstance(b, list) else []
+        w_list = w if isinstance(w, list) else []
+        # ensure dict elements
+        b_list = [x for x in b_list if isinstance(x, dict)]
+        w_list = [x for x in w_list if isinstance(x, dict)]
+        return b_list, w_list, bid, freq
 
     def set_mac_filter(
         self,
@@ -398,23 +434,86 @@ class HuaweiRouter:
         preserve_existing: bool = True,
     ) -> bool:
         current = self.get_wlan_filter_enhance()
+        mac_n = _normalize_mac(mac_address)
+        entry = {"HostName": hostname, "MACAddress": mac_n}
 
-        def build_band_config(band_id: str, freq: str) -> Dict[str, Any]:
-            b_list: List[Dict[str, Any]] = []
-            w_list: List[Dict[str, Any]] = []
-            entry = {"HostName": hostname, "MACAddress": _normalize_mac(mac_address)}
+        # --- Case A: list schema (your router) ---
+        if isinstance(current, list):
+            new_list: List[Dict[str, Any]] = []
+            for band in current:
+                if not isinstance(band, dict):
+                    continue
+
+                b_list, w_list, bid, freq = self._extract_band_lists(band)
+
+                if preserve_existing:
+                    if blacklist:
+                        b_list = self._upsert_mac_list(b_list, hostname, mac_n)
+                    else:
+                        w_list = self._upsert_mac_list(w_list, hostname, mac_n)
+                else:
+                    if blacklist:
+                        b_list = [entry]
+                        w_list = []
+                    else:
+                        w_list = [entry]
+                        b_list = []
+
+                # Keep original object but overwrite the relevant keys.
+                # Prefer the key style already present on this firmware.
+                out_band = dict(band)
+                if "BMACAddresses" in out_band or "WMACAddresses" in out_band:
+                    out_band["BMACAddresses"] = b_list
+                    out_band["WMACAddresses"] = w_list
+                else:
+                    out_band["BMacFilters"] = b_list
+                    out_band["WMacFilters"] = w_list
+
+                out_band["MACAddressControlEnabled"] = True
+                out_band["MacFilterPolicy"] = int(out_band.get("MacFilterPolicy", 0) or 0)
+                if bid:
+                    out_band["ID"] = bid
+                if freq:
+                    out_band["FrequencyBand"] = freq
+
+                new_list.append(out_band)
+
+            # If firmware returned empty list, fall back to creating both bands like the other schema
+            if not new_list:
+                new_list = [
+                    {
+                        "ID": "InternetGatewayDevice.X_Config.Wifi.Radio.1.Ssid.1.",
+                        "FrequencyBand": "2.4GHz",
+                        "MACAddressControlEnabled": True,
+                        "MacFilterPolicy": 0,
+                        "BMACAddresses": [entry] if blacklist else [],
+                        "WMACAddresses": [entry] if not blacklist else [],
+                    },
+                    {
+                        "ID": "InternetGatewayDevice.X_Config.Wifi.Radio.2.Ssid.1.",
+                        "FrequencyBand": "5GHz",
+                        "MACAddressControlEnabled": True,
+                        "MacFilterPolicy": 0,
+                        "BMACAddresses": [entry] if blacklist else [],
+                        "WMACAddresses": [entry] if not blacklist else [],
+                    },
+                ]
+
+            self._post_json("/api/ntwk/wlanfilterenhance", {"bands": new_list})
+            return True
+
+        # --- Case B: dict schema (older/newer firmwares) ---
+        assert isinstance(current, dict)
+
+        def build_band_config(band_id: str, freq: str, band_obj: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+            band_obj = band_obj or {}
+            b_list, w_list, _bid, _freq = self._extract_band_lists(band_obj)
 
             if preserve_existing:
-                existing_b: List[Dict[str, Any]] = []
-                existing_w: List[Dict[str, Any]] = []
-                _ = current  # schema varies; keep conservative
-
                 if blacklist:
-                    b_list = self._upsert_mac_filter_entry(existing_b, hostname, mac_address)
-                    w_list = existing_w
+                    b_list = self._upsert_mac_list(b_list, hostname, mac_n)
                 else:
-                    w_list = self._upsert_mac_filter_entry(existing_w, hostname, mac_address)
-                    b_list = existing_b
+                    w_list = self._upsert_mac_list(w_list, hostname, mac_n)
             else:
                 if blacklist:
                     b_list = [entry]
@@ -423,6 +522,7 @@ class HuaweiRouter:
                     w_list = [entry]
                     b_list = []
 
+            # In dict-schema post we keep the original keys used by this code path:
             return {
                 "ID": band_id,
                 "FrequencyBand": freq,
@@ -432,19 +532,28 @@ class HuaweiRouter:
                 "WMacFilters": w_list,
             }
 
+        config2g = current.get("config2g") if isinstance(current.get("config2g"), dict) else None
+        config5g = current.get("config5g") if isinstance(current.get("config5g"), dict) else None
+
         post_data = {
             "config2g": build_band_config(
                 "InternetGatewayDevice.X_Config.Wifi.Radio.1.Ssid.1.",
                 "2.4GHz",
+                config2g,
             ),
             "config5g": build_band_config(
-                "InternetGatewayDevice.X_Config.Wifi.Radio.2.Ssid.1.Ssid.1.".replace(".Ssid.1.Ssid.1.", ".Ssid.1."),
+                "InternetGatewayDevice.X_Config.Wifi.Radio.2.Ssid.1.",
                 "5GHz",
+                config5g,
             ),
         }
 
         self._post_json("/api/ntwk/wlanfilterenhance", post_data)
         return True
+
+    # ----------------------------
+    # SSID
+    # ----------------------------
 
     def set_ssid(
         self,
