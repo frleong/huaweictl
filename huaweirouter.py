@@ -9,15 +9,24 @@ Changes (SSL support + accept self-signed):
 - Can auto-detect https by trying https first (optional)
 - Can disable TLS certificate verification (verify=False) to accept self-signed certs
 - Avoids redirect-induced SSL verification failures by using the correct scheme
+
+MAC filter note (important for your firmware):
+- GET /api/ntwk/wlanfilterenhance may return a LIST schema (BMACAddresses/WMACAddresses)
+- But POST must use the GUI DICT schema:
+    data: {config2g:{BMacFilters/WMacFilters...}, config5g:{...}}
+  Otherwise the router may return 200 but silently ignore the update.
+
+This version ALWAYS POSTS the GUI dict schema for MAC filters.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Union
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Union, Tuple
 
 import hashlib
 import hmac
+import json
 import requests
 from Crypto import Random
 from lxml import etree
@@ -43,8 +52,8 @@ def _ensure_bool_or_none(x: Any, name: str) -> Optional[bool]:
 
 def _normalize_mac(mac: str) -> str:
     """
-    Normalize a MAC address to lower-case colon-separated format if possible.
-    Accepts already normalized values; minimally validates.
+    Normalize a MAC address to colon-separated format and validate.
+    IMPORTANT: Your firmware rejects lowercase MACs in wlanfilterenhance, so we output UPPERCASE.
     """
     if not isinstance(mac, str):
         raise TypeError("mac must be a string")
@@ -54,10 +63,125 @@ def _normalize_mac(mac: str) -> str:
         raise ValueError(f"Invalid MAC address: {mac!r}")
     for p in parts:
         int(p, 16)  # raises if not hex
-    return ":".join(parts)
+    return ":".join(parts).upper()
 
 
 WlanFilterEnhance = Union[Dict[str, Any], List[Dict[str, Any]]]
+
+
+@dataclass
+class MacEntry:
+    HostName: str
+    MACAddress: str  # normalized uppercase
+
+    @staticmethod
+    def from_dict(d: Dict[str, Any]) -> Optional["MacEntry"]:
+        if not isinstance(d, dict):
+            return None
+        mac = d.get("MACAddress")
+        if not isinstance(mac, str) or not mac.strip():
+            return None
+        host = d.get("HostName")
+        try:
+            mac_n = _normalize_mac(mac)
+        except Exception:
+            # keep raw but still return something useful
+            mac_n = mac.strip()
+        return MacEntry(
+            HostName=host.strip() if isinstance(host, str) else "",
+            MACAddress=mac_n,
+        )
+
+    def to_dict(self) -> Dict[str, str]:
+        return {"HostName": self.HostName, "MACAddress": self.MACAddress}
+
+
+@dataclass
+class BandConfig:
+    """
+    GUI POST schema for one band:
+      - BMacFilters / WMacFilters are list[{"HostName","MACAddress"}]
+      - ID / FrequencyBand required
+      - MACAddressControlEnabled / MacFilterPolicy required-ish
+    """
+    ID: str
+    FrequencyBand: str  # "2.4GHz" or "5GHz"
+    MACAddressControlEnabled: bool = True
+    MacFilterPolicy: int = 0
+    BMacFilters: List[MacEntry] = field(default_factory=list)
+    WMacFilters: List[MacEntry] = field(default_factory=list)
+
+    def ensure_required(self, key: str) -> None:
+        if not self.ID.strip():
+            self.ID = (
+                "InternetGatewayDevice.X_Config.Wifi.Radio.1.Ssid.1."
+                if key == "config2g"
+                else "InternetGatewayDevice.X_Config.Wifi.Radio.2.Ssid.1."
+            )
+        if not self.FrequencyBand.strip():
+            self.FrequencyBand = "2.4GHz" if key == "config2g" else "5GHz"
+
+    def upsert(self, *, blacklist: bool, entry: MacEntry) -> None:
+        target = self.BMacFilters if blacklist else self.WMacFilters
+        mac_n = _normalize_mac(entry.MACAddress)
+        replaced = False
+        out: List[MacEntry] = []
+        for e in target:
+            if _normalize_mac(e.MACAddress) == mac_n:
+                out.append(MacEntry(HostName=entry.HostName, MACAddress=mac_n))
+                replaced = True
+            else:
+                out.append(e)
+        if not replaced:
+            out.append(MacEntry(HostName=entry.HostName, MACAddress=mac_n))
+        if blacklist:
+            self.BMacFilters = out
+        else:
+            self.WMacFilters = out
+
+    def remove(self, *, blacklist: bool, mac: str) -> bool:
+        target = self.BMacFilters if blacklist else self.WMacFilters
+        mac_n = _normalize_mac(mac)
+        new = [e for e in target if _normalize_mac(e.MACAddress) != mac_n]
+        changed = len(new) != len(target)
+        if blacklist:
+            self.BMacFilters = new
+        else:
+            self.WMacFilters = new
+        return changed
+
+    def replace_with_single(self, *, blacklist: bool, entry: MacEntry) -> None:
+        if blacklist:
+            self.BMacFilters = [entry]
+            self.WMacFilters = []
+        else:
+            self.WMacFilters = [entry]
+            self.BMacFilters = []
+
+    def to_gui_dict(self) -> Dict[str, Any]:
+        return {
+            "BMacFilters": [e.to_dict() for e in self.BMacFilters],
+            "WMacFilters": [e.to_dict() for e in self.WMacFilters],
+            "ID": self.ID,
+            "FrequencyBand": self.FrequencyBand,
+            "MACAddressControlEnabled": bool(self.MACAddressControlEnabled),
+            "MacFilterPolicy": int(self.MacFilterPolicy),
+        }
+
+
+@dataclass
+class MacFilterConfig:
+    config2g: BandConfig
+    config5g: BandConfig
+
+    def to_gui_payload(self) -> Dict[str, Any]:
+        # ALWAYS GUI dict schema for POST
+        self.config2g.ensure_required("config2g")
+        self.config5g.ensure_required("config5g")
+        return {
+            "config2g": self.config2g.to_gui_dict(),
+            "config5g": self.config5g.to_gui_dict(),
+        }
 
 
 class HuaweiRouter:
@@ -68,6 +192,10 @@ class HuaweiRouter:
       - Set scheme="https" to force HTTPS
       - Set verify_tls=False to accept self-signed/untrusted certs
       - Set auto_https=True (default) to try https first, then http
+
+    Debug:
+      - debug=True prints request/response dumps
+      - debug_max_body limits printed response/request bodies (chars)
     """
 
     def __init__(
@@ -80,12 +208,17 @@ class HuaweiRouter:
         session: Optional[requests.Session] = None,
         timeout: float = 10.0,
         user_agent: str = "huaweictl/2.1",
+        debug: bool = False,
+        debug_max_body: int = 4000,
     ) -> None:
         self._hostname = hostname
         self._timeout = timeout
         self._user_agent = user_agent
         self._verify_tls = verify_tls
         self._auto_https = auto_https
+
+        self._debug = bool(debug)
+        self._debug_max_body = int(debug_max_body)
 
         if scheme is not None:
             if scheme not in ("http", "https"):
@@ -100,10 +233,62 @@ class HuaweiRouter:
         if not verify_tls:
             try:
                 import urllib3
-
                 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
             except Exception:
                 pass
+
+    # ----------------------------
+    # Debug helpers
+    # ----------------------------
+
+    def _dbg(self, s: str) -> None:
+        if self._debug:
+            print(s)
+
+    def _dbg_json(self, obj: Any) -> str:
+        try:
+            return json.dumps(obj, ensure_ascii=False, indent=2)
+        except Exception:
+            return repr(obj)
+
+    def _dbg_trunc(self, s: str) -> str:
+        if not isinstance(s, str):
+            s = repr(s)
+        if self._debug_max_body > 0 and len(s) > self._debug_max_body:
+            return s[: self._debug_max_body] + "\n<...truncated...>"
+        return s
+
+    @staticmethod
+    def _dbg_redact_headers(headers: Dict[str, str]) -> Dict[str, str]:
+        out: Dict[str, str] = {}
+        for k, v in (headers or {}).items():
+            if k.lower() in ("authorization", "proxy-authorization"):
+                out[k] = "<redacted>"
+            else:
+                out[k] = v
+        return out
+
+    def _dbg_request(self, method: str, url: str, headers: Dict[str, str], json_body: Any) -> None:
+        if not self._debug:
+            return
+        self._dbg("\n===== REQUEST =====")
+        self._dbg(f"{method} {url}")
+        self._dbg("Headers:")
+        self._dbg(self._dbg_json(self._dbg_redact_headers(headers)))
+        if json_body is None:
+            self._dbg("JSON: <none>")
+        else:
+            self._dbg("JSON:")
+            self._dbg(self._dbg_trunc(self._dbg_json(json_body)))
+
+    def _dbg_response(self, r: requests.Response) -> None:
+        if not self._debug:
+            return
+        self._dbg("\n===== RESPONSE =====")
+        self._dbg(f"Status: {r.status_code}")
+        self._dbg(f"Content-Type: {r.headers.get('Content-Type', '')}")
+        self._dbg("Body:")
+        self._dbg(self._dbg_trunc(r.text))
 
     # ----------------------------
     # Low-level helpers
@@ -157,17 +342,46 @@ class HuaweiRouter:
                 return None
         return None
 
+    def _raise_if_api_error(self, path: str, obj: Dict[str, Any]) -> None:
+        """
+        Unified API error detection.
+
+        Some firmwares return errcode=0 but include error markers like:
+          {"Wlan.Filter":"BMacAddr_err"}
+        """
+        # classic numeric codes
+        if "err" in obj:
+            v = self._coerce_int_maybe(obj.get("err"))
+            if v is not None and v != 0:
+                raise HuaweiRouterError(f"API error from {path}: {obj}")
+        if "errcode" in obj:
+            v = self._coerce_int_maybe(obj.get("errcode"))
+            if v is not None and v != 0:
+                raise HuaweiRouterError(f"API error from {path}: {obj}")
+
+        # string error markers
+        for k in ("Wlan.Filter", "Wlan.Filter.errno", "Wlan.Filter.Error"):
+            if k in obj:
+                val = obj.get(k)
+                if isinstance(val, str) and val.strip() and val.strip() not in ("0", "OK", "Ok", "ok"):
+                    raise HuaweiRouterError(f"API error from {path}: {k}={val!r} full={obj}")
+                if isinstance(val, (int, float)) and int(val) != 0:
+                    raise HuaweiRouterError(f"API error from {path}: {k}={val!r} full={obj}")
+
     def _request(
         self,
         method: str,
         path: str,
         *,
-        json_body: Optional[Dict[str, Any]] = None,
+        json_body: Optional[Any] = None,
         expect_json: bool = True,
         check_error: bool = True,
         allow_redirects: bool = True,
     ) -> Any:
         url = f"{self._base_url}{path}"
+
+        self._dbg_request(method, url, self.headers, json_body)
+
         r = self._session.request(
             method=method,
             url=url,
@@ -177,6 +391,8 @@ class HuaweiRouter:
             verify=self._verify_tls,
             allow_redirects=allow_redirects,
         )
+
+        self._dbg_response(r)
         r.raise_for_status()
 
         if not expect_json:
@@ -191,23 +407,15 @@ class HuaweiRouter:
 
         if isinstance(obj, dict):
             self._update_csrf_from_json(obj)
-
             if check_error:
-                if "err" in obj:
-                    v = self._coerce_int_maybe(obj.get("err"))
-                    if v is not None and v != 0:
-                        raise HuaweiRouterError(f"API error from {path}: {obj}")
-                if "errcode" in obj:
-                    v = self._coerce_int_maybe(obj.get("errcode"))
-                    if v is not None and v != 0:
-                        raise HuaweiRouterError(f"API error from {path}: {obj}")
+                self._raise_if_api_error(path, obj)
 
         return obj
 
     def _get_json(self, path: str) -> Any:
         return self._request("GET", path, json_body=None, expect_json=True, check_error=False)
 
-    def _post_json(self, path: str, data: Dict[str, Any]) -> Dict[str, Any]:
+    def _post_json(self, path: str, data: Any) -> Dict[str, Any]:
         payload = {
             "csrf": {"csrf_param": self._csrf.param, "csrf_token": self._csrf.token},
             "data": data,
@@ -230,9 +438,7 @@ class HuaweiRouter:
 
         candidates = [self._base_url]
         if self._auto_https:
-            https_url = f"https://{self._hostname}"
-            http_url = f"http://{self._hostname}"
-            candidates = [https_url, http_url]
+            candidates = [f"https://{self._hostname}", f"http://{self._hostname}"]
 
         for base in candidates:
             self._base_url = base
@@ -246,13 +452,7 @@ class HuaweiRouter:
                 )
                 self._update_csrf_from_html(text)
                 return
-            except requests.exceptions.SSLError as e:
-                last_err = e
-                continue
-            except requests.RequestException as e:
-                last_err = e
-                continue
-            except HuaweiRouterError as e:
+            except (requests.exceptions.SSLError, requests.RequestException, HuaweiRouterError) as e:
                 last_err = e
                 continue
 
@@ -359,15 +559,10 @@ class HuaweiRouter:
         return True
 
     # ----------------------------
-    # MAC filter (schema-flexible)
+    # MAC filter (model + conversions)
     # ----------------------------
 
     def get_wlan_filter_enhance(self) -> WlanFilterEnhance:
-        """
-        Firmware variations observed:
-          - dict schema: {"config2g": {...}, "config5g": {...}, ...}
-          - list schema: [{...2.4GHz...}, {...5GHz...}]
-        """
         obj = self._get_json("/api/ntwk/wlanfilterenhance")
         if isinstance(obj, dict):
             return obj
@@ -376,54 +571,139 @@ class HuaweiRouter:
         raise HuaweiRouterError(f"Unexpected /api/ntwk/wlanfilterenhance response: {obj!r}")
 
     @staticmethod
-    def _upsert_mac_list(
-        entries: List[Dict[str, Any]],
-        hostname: str,
-        mac: str,
-    ) -> List[Dict[str, Any]]:
-        mac_n = _normalize_mac(mac)
-        out: List[Dict[str, Any]] = []
-        replaced = False
-        for e in entries or []:
-            if isinstance(e, dict):
-                m = e.get("MACAddress")
-                try:
-                    if isinstance(m, str) and _normalize_mac(m) == mac_n:
-                        out.append({"HostName": hostname, "MACAddress": mac_n})
-                        replaced = True
-                        continue
-                except Exception:
-                    pass
-            out.append(e)
-        if not replaced:
-            out.append({"HostName": hostname, "MACAddress": mac_n})
-        return out
-
-    @staticmethod
-    def _extract_band_lists(band_obj: Dict[str, Any]) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]], str, str]:
+    def _extract_band_lists(
+        band_obj: Dict[str, Any]
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], str, str, bool, int]:
         """
-        Return (blacklist, whitelist, id, freq) from either key style.
-
-        Key styles:
-          - BMacFilters / WMacFilters
-          - BMACAddresses / WMACAddresses
+        Return (blacklist, whitelist, id, freq, enabled, policy) from either key style.
+        Accepts both:
+          - BMACAddresses / WMACAddresses (list schema)
+          - BMacFilters / WMacFilters (dict schema)
         """
         bid = str(band_obj.get("ID", "") or "")
         freq = str(band_obj.get("FrequencyBand", "") or "")
+        enabled = bool(band_obj.get("MACAddressControlEnabled", True))
+        policy = int(band_obj.get("MacFilterPolicy", 0) or 0)
 
-        b = band_obj.get("BMacFilters")
-        w = band_obj.get("WMacFilters")
+        if "BMACAddresses" in band_obj or "WMACAddresses" in band_obj:
+            b = band_obj.get("BMACAddresses")
+            w = band_obj.get("WMACAddresses")
+        else:
+            b = band_obj.get("BMacFilters")
+            w = band_obj.get("WMacFilters")
+
         if not isinstance(b, list):
             b = band_obj.get("BMACAddresses")
         if not isinstance(w, list):
             w = band_obj.get("WMACAddresses")
+        if not isinstance(b, list):
+            b = band_obj.get("BMacFilters")
+        if not isinstance(w, list):
+            w = band_obj.get("WMacFilters")
 
-        b_list = b if isinstance(b, list) else []
-        w_list = w if isinstance(w, list) else []
-        # ensure dict elements
-        b_list = [x for x in b_list if isinstance(x, dict)]
-        w_list = [x for x in w_list if isinstance(x, dict)]
-        return b_list, w_list, bid, freq
+        b_list = [x for x in (b if isinstance(b, list) else []) if isinstance(x, dict)]
+        w_list = [x for x in (w if isinstance(w, list) else []) if isinstance(x, dict)]
+        return b_list, w_list, bid, freq, enabled, policy
+
+    def _macfilter_from_raw(self, raw: WlanFilterEnhance) -> MacFilterConfig:
+        """
+        Convert GET schema (list or dict) into the internal dataclass model.
+        """
+        def default_band(key: str) -> BandConfig:
+            if key == "config2g":
+                return BandConfig(
+                    ID="InternetGatewayDevice.X_Config.Wifi.Radio.1.Ssid.1.",
+                    FrequencyBand="2.4GHz",
+                    MACAddressControlEnabled=True,
+                    MacFilterPolicy=0,
+                )
+            return BandConfig(
+                ID="InternetGatewayDevice.X_Config.Wifi.Radio.2.Ssid.1.",
+                FrequencyBand="5GHz",
+                MACAddressControlEnabled=True,
+                MacFilterPolicy=0,
+            )
+
+        def band_from_obj(key: str, obj: Dict[str, Any]) -> BandConfig:
+            b_raw, w_raw, bid, freq, enabled, policy = self._extract_band_lists(obj)
+            band = default_band(key)
+            band.ID = bid or band.ID
+            band.FrequencyBand = freq or band.FrequencyBand
+            band.MACAddressControlEnabled = bool(enabled)
+            band.MacFilterPolicy = int(policy)
+
+            b_entries = [MacEntry.from_dict(x) for x in b_raw]
+            w_entries = [MacEntry.from_dict(x) for x in w_raw]
+            band.BMacFilters = [e for e in b_entries if e is not None]
+            band.WMacFilters = [e for e in w_entries if e is not None]
+            return band
+
+        if isinstance(raw, dict):
+            c2 = raw.get("config2g")
+            c5 = raw.get("config5g")
+            b2 = band_from_obj("config2g", c2) if isinstance(c2, dict) else default_band("config2g")
+            b5 = band_from_obj("config5g", c5) if isinstance(c5, dict) else default_band("config5g")
+            return MacFilterConfig(config2g=b2, config5g=b5)
+
+        # list schema
+        assert isinstance(raw, list)
+        by_freq: Dict[str, Dict[str, Any]] = {}
+        for band in raw:
+            if not isinstance(band, dict):
+                continue
+            freq = str(band.get("FrequencyBand", "") or "")
+            if freq:
+                by_freq[freq] = band
+
+        b2 = band_from_obj("config2g", by_freq.get("2.4GHz", {}))
+        b5 = band_from_obj("config5g", by_freq.get("5GHz", {}))
+        return MacFilterConfig(config2g=b2, config5g=b5)
+
+    # Public MAC filter methods
+
+    def list_mac_filters(self) -> List[Dict[str, Any]]:
+        """
+        Returns a stable list for CLI rendering (same format as before):
+        [
+          {band,id,enabled,policy,blacklist:[{HostName,MACAddress}],whitelist:[...]}
+        ]
+        """
+        raw = self.get_wlan_filter_enhance()
+        cfg = self._macfilter_from_raw(raw)
+
+        def band_payload(b: BandConfig) -> Dict[str, Any]:
+            # ensure stable output
+            bl = sorted([e.to_dict() for e in b.BMacFilters], key=lambda x: (x.get("HostName", ""), x.get("MACAddress", "")))
+            wl = sorted([e.to_dict() for e in b.WMacFilters], key=lambda x: (x.get("HostName", ""), x.get("MACAddress", "")))
+            return {
+                "band": b.FrequencyBand,
+                "id": b.ID,
+                "enabled": bool(b.MACAddressControlEnabled),
+                "policy": b.MacFilterPolicy,
+                "blacklist": bl,
+                "whitelist": wl,
+            }
+
+        return [band_payload(cfg.config2g), band_payload(cfg.config5g)]
+
+    def clear_mac_filters(self, *, which: str = "both") -> bool:
+        which = which.lower().strip()
+        if which not in ("black", "white", "both"):
+            raise ValueError("which must be one of: black, white, both")
+
+        cfg = self._macfilter_from_raw(self.get_wlan_filter_enhance())
+
+        for key, band in (("config2g", cfg.config2g), ("config5g", cfg.config5g)):
+            if which in ("black", "both"):
+                band.BMacFilters = []
+            if which in ("white", "both"):
+                band.WMacFilters = []
+            band.MACAddressControlEnabled = True
+            band.MacFilterPolicy = int(band.MacFilterPolicy or 0)
+            band.ensure_required(key)
+
+        self._post_json("/api/ntwk/wlanfilterenhance", cfg.to_gui_payload())
+        return True
 
     def set_mac_filter(
         self,
@@ -432,123 +712,38 @@ class HuaweiRouter:
         hostname: str,
         mac_address: str,
         preserve_existing: bool = True,
+        remove: bool = False,
     ) -> bool:
-        current = self.get_wlan_filter_enhance()
+        """
+        Add/update/remove an entry in MAC filter lists (both 2.4G and 5G).
+
+        - blacklist=True: operate on BMacFilters (denylist)
+          blacklist=False: operate on WMacFilters (allowlist)
+
+        - remove=True: remove the MAC from the selected list; ignores hostname/preserve_existing.
+
+        - preserve_existing=True: upsert within existing list
+          preserve_existing=False: replace lists (selected list becomes only this entry; the other list cleared)
+        """
+        cfg = self._macfilter_from_raw(self.get_wlan_filter_enhance())
+
         mac_n = _normalize_mac(mac_address)
-        entry = {"HostName": hostname, "MACAddress": mac_n}
+        entry = MacEntry(HostName=hostname, MACAddress=mac_n)
 
-        # --- Case A: list schema (your router) ---
-        if isinstance(current, list):
-            new_list: List[Dict[str, Any]] = []
-            for band in current:
-                if not isinstance(band, dict):
-                    continue
-
-                b_list, w_list, bid, freq = self._extract_band_lists(band)
-
-                if preserve_existing:
-                    if blacklist:
-                        b_list = self._upsert_mac_list(b_list, hostname, mac_n)
-                    else:
-                        w_list = self._upsert_mac_list(w_list, hostname, mac_n)
-                else:
-                    if blacklist:
-                        b_list = [entry]
-                        w_list = []
-                    else:
-                        w_list = [entry]
-                        b_list = []
-
-                # Keep original object but overwrite the relevant keys.
-                # Prefer the key style already present on this firmware.
-                out_band = dict(band)
-                if "BMACAddresses" in out_band or "WMACAddresses" in out_band:
-                    out_band["BMACAddresses"] = b_list
-                    out_band["WMACAddresses"] = w_list
-                else:
-                    out_band["BMacFilters"] = b_list
-                    out_band["WMacFilters"] = w_list
-
-                out_band["MACAddressControlEnabled"] = True
-                out_band["MacFilterPolicy"] = int(out_band.get("MacFilterPolicy", 0) or 0)
-                if bid:
-                    out_band["ID"] = bid
-                if freq:
-                    out_band["FrequencyBand"] = freq
-
-                new_list.append(out_band)
-
-            # If firmware returned empty list, fall back to creating both bands like the other schema
-            if not new_list:
-                new_list = [
-                    {
-                        "ID": "InternetGatewayDevice.X_Config.Wifi.Radio.1.Ssid.1.",
-                        "FrequencyBand": "2.4GHz",
-                        "MACAddressControlEnabled": True,
-                        "MacFilterPolicy": 0,
-                        "BMACAddresses": [entry] if blacklist else [],
-                        "WMACAddresses": [entry] if not blacklist else [],
-                    },
-                    {
-                        "ID": "InternetGatewayDevice.X_Config.Wifi.Radio.2.Ssid.1.",
-                        "FrequencyBand": "5GHz",
-                        "MACAddressControlEnabled": True,
-                        "MacFilterPolicy": 0,
-                        "BMACAddresses": [entry] if blacklist else [],
-                        "WMACAddresses": [entry] if not blacklist else [],
-                    },
-                ]
-
-            self._post_json("/api/ntwk/wlanfilterenhance", {"bands": new_list})
-            return True
-
-        # --- Case B: dict schema (older/newer firmwares) ---
-        assert isinstance(current, dict)
-
-        def build_band_config(band_id: str, freq: str, band_obj: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-            band_obj = band_obj or {}
-            b_list, w_list, _bid, _freq = self._extract_band_lists(band_obj)
-
-            if preserve_existing:
-                if blacklist:
-                    b_list = self._upsert_mac_list(b_list, hostname, mac_n)
-                else:
-                    w_list = self._upsert_mac_list(w_list, hostname, mac_n)
+        for key, band in (("config2g", cfg.config2g), ("config5g", cfg.config5g)):
+            if remove:
+                band.remove(blacklist=blacklist, mac=mac_n)
             else:
-                if blacklist:
-                    b_list = [entry]
-                    w_list = []
+                if preserve_existing:
+                    band.upsert(blacklist=blacklist, entry=entry)
                 else:
-                    w_list = [entry]
-                    b_list = []
+                    band.replace_with_single(blacklist=blacklist, entry=entry)
 
-            # In dict-schema post we keep the original keys used by this code path:
-            return {
-                "ID": band_id,
-                "FrequencyBand": freq,
-                "MACAddressControlEnabled": True,
-                "MacFilterPolicy": 0,
-                "BMacFilters": b_list,
-                "WMacFilters": w_list,
-            }
+            band.MACAddressControlEnabled = True
+            band.MacFilterPolicy = int(band.MacFilterPolicy or 0)
+            band.ensure_required(key)
 
-        config2g = current.get("config2g") if isinstance(current.get("config2g"), dict) else None
-        config5g = current.get("config5g") if isinstance(current.get("config5g"), dict) else None
-
-        post_data = {
-            "config2g": build_band_config(
-                "InternetGatewayDevice.X_Config.Wifi.Radio.1.Ssid.1.",
-                "2.4GHz",
-                config2g,
-            ),
-            "config5g": build_band_config(
-                "InternetGatewayDevice.X_Config.Wifi.Radio.2.Ssid.1.",
-                "5GHz",
-                config5g,
-            ),
-        }
-
-        self._post_json("/api/ntwk/wlanfilterenhance", post_data)
+        self._post_json("/api/ntwk/wlanfilterenhance", cfg.to_gui_payload())
         return True
 
     # ----------------------------

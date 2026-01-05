@@ -9,7 +9,7 @@ Improvements vs original:
 - credentials via flags or environment variables
 - consistent exit codes (0 OK, 1 WARN/failed)
 
-Added in this version:
+Added in previous versions:
 - topology_table subcommand: prints a host->router/AP table derived from get_topology()
 - output format option for topology_table: text (default), json, html
 
@@ -17,6 +17,21 @@ Added (hosts):
 - hosts_table subcommand: prints host info derived from /api/system/HostInfo
   Columns: Hostname, IP, RSSI, Router/AP(parent MAC if topology available)
   Output format: text (default), json
+
+Added (mac filters):
+- list_mac_filters subcommand: prints MAC filter lists (black/white) for 2.4G and 5G
+  Output format: text (default), json
+- clear_mac_filters subcommand: clears blacklist/whitelist/both
+
+Refactor (requested):
+- set_mac_filter is now a command group with sub-actions:
+    set_mac_filter add    (default upsert; optional --replace)
+    set_mac_filter remove
+    set_mac_filter clear  (alias of clear_mac_filters)
+  This removes the need for a dummy host parameter when removing.
+
+Debug:
+- --debug prints HTTP request/response dumps from huaweirouter.HuaweiRouter
 """
 
 from __future__ import annotations
@@ -72,11 +87,6 @@ def topology_rows(roots: List[Dict[str, Any]]) -> List[Dict[str, str]]:
     """
     Flatten get_topology() into rows:
       host, mac, access, parent_router_mac
-
-    The "parent router" is inferred as:
-      - top-level devices attach to the main router (routerSelf MAC if present, else "-")
-      - if a node has children and HiLinkType == "Device", that node is treated as an AP/extender/router
-        for its subtree, and becomes the parent_router_mac for those children.
     """
     rows: List[Dict[str, str]] = []
 
@@ -208,9 +218,6 @@ def _s(x: Any, default: str = "-") -> str:
 
 
 def _mac_norm(x: Any) -> str:
-    # Minimal normalization for joining HostInfo with topology MACs
-    # - lower-case
-    # - replace '-' with ':'
     s = _s(x, "")
     return s.lower().replace("-", ":")
 
@@ -222,7 +229,6 @@ def hostinfo_rows(
     rows: List[Dict[str, str]] = []
     for h in hosts:
         mac = _mac_norm(h.get("MACAddress"))
-        # HostName 在 HostInfo 里比较常用；部分固件可能使用 ActualName
         host = _s(h.get("HostName") or h.get("ActualName") or h.get("ID"))
         ip = _s(h.get("IPAddress"))
         rssi = _s(h.get("rssi"))
@@ -270,7 +276,43 @@ def render_hosts_text_table(rows: List[Dict[str, str]]) -> str:
 
 
 # ----------------------------
-# Existing commands
+# MAC filter list rendering
+# ----------------------------
+
+def render_mac_filters_text(bands: List[Dict[str, Any]]) -> str:
+    if not bands:
+        return "No MAC filter data.\n"
+
+    def fmt_entries(entries: List[Dict[str, Any]]) -> List[str]:
+        out: List[str] = []
+        for e in entries or []:
+            if not isinstance(e, dict):
+                continue
+            mac = _s(e.get("MACAddress"), "")
+            host = _s(e.get("HostName"), "")
+            if not mac:
+                continue
+            out.append(f"- {mac}" + (f"  ({host})" if host and host != "-" else ""))
+        return out or ["- (none)"]
+
+    lines: List[str] = []
+    for b in bands:
+        band = _s(b.get("band"), "-")
+        enabled = bool(b.get("enabled", False))
+        policy = b.get("policy")
+        lines.append(f"== {band} ==")
+        lines.append(f"Enabled: {enabled}  Policy: {_s(policy)}")
+        lines.append("Blacklist:")
+        lines.extend(fmt_entries(b.get("blacklist", [])))
+        lines.append("Whitelist:")
+        lines.extend(fmt_entries(b.get("whitelist", [])))
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+# ----------------------------
+# Commands
 # ----------------------------
 
 def cmd_get_topology(router: HuaweiRouter, _args: argparse.Namespace) -> int:
@@ -298,7 +340,6 @@ def cmd_topology_table(router: HuaweiRouter, args: argparse.Namespace) -> int:
         print(render_html_table(rows, title))
         return 0
 
-    # text
     print(render_text_table(rows), end="")
     return 0
 
@@ -415,20 +456,78 @@ def cmd_check_repeater_ssid(router: HuaweiRouter, args: argparse.Namespace) -> i
     return 0
 
 
+# ----------------------------
+# MAC filter commands (refactored)
+# ----------------------------
+
 def cmd_set_mac_filter(router: HuaweiRouter, args: argparse.Namespace) -> int:
+    """
+    Handles:
+      set_mac_filter add policy host mac [--replace]
+      set_mac_filter remove policy mac
+      set_mac_filter clear which
+    """
     try:
-        router.set_mac_filter(
-            blacklist=(args.policy == "black"),
-            hostname=args.host,
-            mac_address=args.mac,
-            preserve_existing=(not args.replace),
-        )
-        action = "blacklisted" if args.policy == "black" else "whitelisted"
-        print(f"OK: {action} {args.host} {args.mac}@{args.router}")
+        if args.action == "add":
+            router.set_mac_filter(
+                blacklist=(args.policy == "black"),
+                hostname=args.host,
+                mac_address=args.mac,
+                preserve_existing=(not args.replace),
+                remove=False,
+            )
+            action = "blacklisted" if args.policy == "black" else "whitelisted"
+            print(f"OK: {action} {args.host} {args.mac}@{args.router}")
+            return 0
+
+        if args.action == "remove":
+            router.set_mac_filter(
+                blacklist=(args.policy == "black"),
+                hostname="",
+                mac_address=args.mac,
+                preserve_existing=True,
+                remove=True,
+            )
+            action = "removed from blacklist" if args.policy == "black" else "removed from whitelist"
+            print(f"OK: {action} {args.mac}@{args.router}")
+            return 0
+
+        if args.action == "clear":
+            router.clear_mac_filters(which=args.which)
+            print(f"OK: cleared mac filters ({args.which})")
+            return 0
+
+        print("WARN: unknown set_mac_filter action", file=sys.stderr)
+        return 1
+
+    except Exception as e:
+        print(f"WARN: mac filter operation failed: {e}", file=sys.stderr)
+        return 1
+
+
+def cmd_list_mac_filters(router: HuaweiRouter, args: argparse.Namespace) -> int:
+    try:
+        bands = router.list_mac_filters()
+    except Exception as e:
+        print(f"WARN: failed to list mac filters: {e}", file=sys.stderr)
+        return 1
+
+    if args.format == "json":
+        payload = {"router": args.router, "bands": bands}
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    print(render_mac_filters_text(bands), end="")
+    return 0
+
+
+def cmd_clear_mac_filters(router: HuaweiRouter, args: argparse.Namespace) -> int:
+    try:
+        router.clear_mac_filters(which=args.which)
+        print(f"OK: cleared mac filters ({args.which})")
         return 0
     except Exception as e:
-        action = "blacklist" if args.policy == "black" else "whitelist"
-        print(f"WARN: failed to {action} {args.host} {args.mac}@{args.router}: {e}")
+        print(f"WARN: failed to clear mac filters: {e}", file=sys.stderr)
         return 1
 
 
@@ -478,34 +577,25 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--password", default=env_default("HUAWEI_PASS", ""), help="Router password (env: HUAWEI_PASS)")
     p.add_argument("--timeout", type=float, default=float(env_default("HUAWEI_TIMEOUT", "10")), help="HTTP timeout seconds")
 
+    p.add_argument("--debug", action="store_true", help="Print HTTP request/response dumps")
+    p.add_argument("--debug-max-body", type=int, default=4000, help="Max chars of body to print in debug dumps")
+
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("get_topology", help="Print topology JSON")
 
-    # Formatted topology output
     s = sub.add_parser("topology_table", help="Print host->router/AP topology as table")
-    s.add_argument(
-        "-f",
-        "--format",
-        choices=["text", "json", "html"],
-        default="text",
-        help="Output format (default: text)",
-    )
+    s.add_argument("-f", "--format", choices=["text", "json", "html"], default="text", help="Output format")
 
-    # New: hosts table from HostInfo
     s = sub.add_parser("hosts_table", help="Print hosts from /api/system/HostInfo as table")
-    s.add_argument(
-        "-f",
-        "--format",
-        choices=["text", "json"],
-        default="text",
-        help="Output format (default: text)",
-    )
-    s.add_argument(
-        "--no-topology",
-        action="store_true",
-        help="Do not query topology to infer parent router/AP",
-    )
+    s.add_argument("-f", "--format", choices=["text", "json"], default="text", help="Output format")
+    s.add_argument("--no-topology", action="store_true", help="Do not query topology to infer parent router/AP")
+
+    s = sub.add_parser("list_mac_filters", help="List MAC filters (blacklist/whitelist) for 2.4G and 5G")
+    s.add_argument("-f", "--format", choices=["text", "json"], default="text", help="Output format")
+
+    s = sub.add_parser("clear_mac_filters", help="Clear MAC filter blacklist/whitelist")
+    s.add_argument("which", choices=["black", "white", "both"], help="Which list to clear")
 
     sub.add_parser("check_eth_ports", help="Check ethernet ports speed/status")
 
@@ -518,11 +608,22 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("check_repeater_ssid", help="Check repeater SSID matches desired")
     s.add_argument("ssid", help="Desired SSID")
 
-    s = sub.add_parser("set_mac_filter", help="Add/update MAC filter entry")
-    s.add_argument("policy", choices=["white", "black"], help="white=allowlist, black=denylist")
-    s.add_argument("host", help="Host name label")
-    s.add_argument("mac", help="MAC address (aa:bb:cc:dd:ee:ff)")
-    s.add_argument("--replace", action="store_true", help="Replace list instead of preserving existing")
+    # Refactored set_mac_filter -> group with sub-actions
+    s = sub.add_parser("set_mac_filter", help="MAC filter operations")
+    mac_sub = s.add_subparsers(dest="action", required=True)
+
+    a = mac_sub.add_parser("add", help="Add/update MAC filter entry (upsert by default)")
+    a.add_argument("policy", choices=["white", "black"], help="white=allowlist, black=denylist")
+    a.add_argument("host", help="Host name label")
+    a.add_argument("mac", help="MAC address (aa:bb:cc:dd:ee:ff)")
+    a.add_argument("--replace", action="store_true", help="Replace list instead of preserving existing")
+
+    r = mac_sub.add_parser("remove", help="Remove a MAC from a list")
+    r.add_argument("policy", choices=["white", "black"], help="white=allowlist, black=denylist")
+    r.add_argument("mac", help="MAC address (aa:bb:cc:dd:ee:ff)")
+
+    c = mac_sub.add_parser("clear", help="Clear blacklist/whitelist/both (alias of clear_mac_filters)")
+    c.add_argument("which", choices=["black", "white", "both"], help="Which list to clear")
 
     s = sub.add_parser("set_radio", help="Enable/disable radios")
     s.add_argument("--enable-2g", dest="enable_2g", default=None, help="true/false")
@@ -545,7 +646,13 @@ def main() -> int:
         print("WARN: password is empty. Provide --password or set HUAWEI_PASS.", file=sys.stderr)
         return 1
 
-    router = HuaweiRouter(args.router, timeout=args.timeout, verify_tls=False)
+    router = HuaweiRouter(
+        args.router,
+        timeout=args.timeout,
+        verify_tls=False,
+        debug=args.debug,
+        debug_max_body=args.debug_max_body,
+    )
 
     try:
         router.login(args.user, args.password)
@@ -563,6 +670,10 @@ def main() -> int:
             return cmd_topology_table(router, args)
         if args.cmd == "hosts_table":
             return cmd_hosts_table(router, args)
+        if args.cmd == "list_mac_filters":
+            return cmd_list_mac_filters(router, args)
+        if args.cmd == "clear_mac_filters":
+            return cmd_clear_mac_filters(router, args)
         if args.cmd == "check_eth_ports":
             return cmd_check_eth_ports(router, args)
         if args.cmd == "check_repeater_signal":
