@@ -314,6 +314,44 @@ def render_mac_filters_text(bands: List[Dict[str, Any]]) -> str:
 # ----------------------------
 # Commands
 # ----------------------------
+def cmd_get_dbho(router: HuaweiRouter, _args: argparse.Namespace) -> int:
+    try:
+        obj = router.get_dbho()
+        print(json.dumps(obj, ensure_ascii=False, indent=2))
+        return 0
+    except Exception as e:
+        print(f"WARN: failed to get DBHO: {e}", file=sys.stderr)
+        return 1
+
+def cmd_set_dbho(router: HuaweiRouter, args: argparse.Namespace) -> int:
+    try:
+        v = args.enable.lower()
+        if v in ("true", "1", "yes", "on"):
+            enable = True
+        elif v in ("false", "0", "no", "off"):
+            enable = False
+        else:
+            raise ValueError("enable must be true/false/1/0/yes/no/on/off")
+
+        router.set_dbho(enable)
+        print(f"OK: DbhoEnable set to {enable}")
+        return 0
+    except Exception as e:
+        print(f"WARN: failed to set DBHO: {e}", file=sys.stderr)
+        return 1
+
+
+def cmd_wait_wifi_sync(router: HuaweiRouter, args: argparse.Namespace) -> int:
+    try:
+        ok = router.wait_wifi_sync(timeout=args.timeout, interval=args.interval)
+        if ok:
+            print("OK: WiFi sync completed (WifisyncStatus=true)")
+            return 0
+        print("WARN: WiFi sync timed out (still not synced)", file=sys.stderr)
+        return 1
+    except Exception as e:
+        print(f"WARN: failed while waiting for WiFi sync: {e}", file=sys.stderr)
+        return 1
 
 def cmd_get_topology(router: HuaweiRouter, _args: argparse.Namespace) -> int:
     topo = router.get_topology()
@@ -554,6 +592,20 @@ def cmd_set_radio(router: HuaweiRouter, args: argparse.Namespace) -> int:
         print(f"WARN: failed to set radio: {e}")
         return 1
 
+def cmd_get_ssid(router: HuaweiRouter, _args: argparse.Namespace) -> int:
+    try:
+        state = router.get_repeater_state()
+    
+        ssid_2g = state.get("Wlan24SSID")
+        ssid_5g =  state.get("Wlan5SSID")
+        
+        out = {"ssid_2g": ssid_2g, "ssid_5g": ssid_5g}
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+
+    except Exception as e:
+        print(f"WARN: failed to get SSID: {e}", file=sys.stderr)
+        return 1
 
 def cmd_set_ssid(router: HuaweiRouter, args: argparse.Namespace) -> int:
     try:
@@ -631,10 +683,21 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--init-enable-2g", dest="init_enable_2g", default=None, help="true/false")
     s.add_argument("--init-enable-5g", dest="init_enable_5g", default=None, help="true/false")
 
+    sub.add_parser("get_ssid", help="Get SSID settings as JSON")
+
     s = sub.add_parser("set_ssid", help="Set SSID for both 2.4G and 5G")
     s.add_argument("ssid", help="New SSID")
     s.add_argument("--channel-2g", type=int, default=6)
     s.add_argument("--channel-5g", type=int, default=36)
+
+    sub.add_parser("get_dbho", help="Get dual-band (DBHO) status")
+
+    s = sub.add_parser("set_dbho", help="Enable/disable dual-band (DBHO)")
+    s.add_argument("enable", help="true/false")
+
+    s = sub.add_parser("wait_wifi_sync", help="Wait until WiFi is synced to all mesh routers")
+    s.add_argument("--timeout", type=float, default=120.0, help="Max seconds to wait")
+    s.add_argument("--interval", type=float, default=2.0, help="Polling interval seconds")
 
     return p
 
@@ -686,8 +749,17 @@ def main() -> int:
             return cmd_set_mac_filter(router, args)
         if args.cmd == "set_radio":
             return cmd_set_radio(router, args)
+        if args.cmd == "get_ssid":
+            return cmd_get_ssid(router, args)
         if args.cmd == "set_ssid":
             return cmd_set_ssid(router, args)
+        if args.cmd == "get_dbho":
+            return cmd_get_dbho(router, args)        
+        if args.cmd == "set_dbho":
+            return cmd_set_dbho(router, args)
+        if args.cmd == "wait_wifi_sync":
+            return cmd_wait_wifi_sync(router, args)
+        
     except HuaweiRouterError as e:
         print(f"WARN: API error: {e}")
         return 1

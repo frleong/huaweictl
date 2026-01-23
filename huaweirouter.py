@@ -749,6 +749,17 @@ class HuaweiRouter:
     # ----------------------------
     # SSID
     # ----------------------------
+    def get_router_settings(self, *, type_: str = "notshowpassall") -> Dict[str, Any]:
+        """
+        Get SSID settings (raw JSON).
+
+        Endpoint observed in HAR:
+          GET /api/ntwk/WlanGuideBasic?type=notshowpassall
+        """
+        obj = self._get_json(f"/api/ntwk/WlanGuideBasic?type={type_}")
+        if not isinstance(obj, dict):
+            raise HuaweiRouterError(f"Unexpected /api/ntwk/WlanGuideBasic response: {obj!r}")
+        return obj
 
     def set_ssid(
         self,
@@ -798,3 +809,81 @@ class HuaweiRouter:
 
         self._post_json("/api/ntwk/WlanGuideBasic?type=notshowpassall", data)
         return True
+    
+    # ----------------------------
+    # Dual-band / DBHO (mesh steering / band steering)
+    # ----------------------------
+
+    def get_dbho(self) -> Dict[str, Any]:
+        """
+        Read dual-band/DBHO state.
+
+        Endpoint observed in HAR:
+          GET /api/ntwk/wlandbho
+        """
+        obj = self._get_json("/api/ntwk/wlandbho")
+        if not isinstance(obj, dict):
+            raise HuaweiRouterError(f"Unexpected /api/ntwk/wlandbho response: {obj!r}")
+        return obj
+
+    def set_dbho(self, enable: bool) -> bool:
+        """
+        Enable/disable dual-band/DBHO.
+
+        Endpoint observed in HAR:
+          POST /api/ntwk/wlandbho
+          data: {"DbhoEnable": <bool>}
+        """
+        if not isinstance(enable, bool):
+            raise TypeError("enable must be bool")
+        self._post_json("/api/ntwk/wlandbho", {"DbhoEnable": enable})
+        return True
+
+    # ----------------------------
+    # WiFi sync wait (mesh)
+    # ----------------------------
+
+    def get_wifi_sync_status(self) -> Dict[str, Any]:
+        """
+        GET /api/ntwk/wlanwifisync
+        Expected: {"WifisyncStatus": true/false}
+        """
+        obj = self._get_json("/api/ntwk/wlanwifisync")
+        if not isinstance(obj, dict):
+            raise HuaweiRouterError(f"Unexpected /api/ntwk/wlanwifisync response: {obj!r}")
+        return obj
+
+    def wait_wifi_sync(
+        self,
+        *,
+        timeout: float = 120.0,
+        interval: float = 2.0,
+    ) -> bool:
+        """
+        Poll /api/ntwk/wlanwifisync until WifisyncStatus becomes True or timeout expires.
+
+        Returns:
+          True  -> synced
+          False -> timed out
+        """
+        if timeout <= 0:
+            raise ValueError("timeout must be > 0")
+        if interval <= 0:
+            raise ValueError("interval must be > 0")
+
+        import time
+
+        deadline = time.monotonic() + float(timeout)
+        last_obj: Optional[Dict[str, Any]] = None
+
+        while True:
+            last_obj = self.get_wifi_sync_status()
+            v = last_obj.get("WifisyncStatus", None)
+            if isinstance(v, bool) and v is True:
+                return True
+
+            if time.monotonic() >= deadline:
+                return False
+
+            time.sleep(float(interval))
+
