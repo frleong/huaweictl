@@ -15,8 +15,8 @@ Added in previous versions:
 
 Added (hosts):
 - hosts_table subcommand: prints host info derived from /api/system/HostInfo
-  Columns: Hostname, IP, RSSI, Router/AP(parent MAC if topology available)
-  Output format: text (default), json
+  Columns: Hostname, IP, RSSI, Router/AP(parent MAC if topology available), Interface Type, Device Brand
+  Output format: text (default), json, html
 
 Added (mac filters):
 - list_mac_filters subcommand: prints MAC filter lists (black/white) for 2.4G and 5G
@@ -233,13 +233,17 @@ def hostinfo_rows(
         ip = _s(h.get("IPAddress"))
         rssi = _s(h.get("rssi"))
         parent = _s(mac_to_parent.get(mac), "-")
+        dev_brands = _s(h.get("DevBrands"), "-")
+        interface_type = _s(h.get("InterfaceType"), "-")
 
         rows.append(
             {
                 "host": host,
+                "dev_brands": dev_brands,
                 "ip": ip,
-                "rssi": rssi,
+                "mac": mac,
                 "parent_router_mac": parent,
+                "interface_type": interface_type,
             }
         )
 
@@ -248,31 +252,109 @@ def hostinfo_rows(
 
 
 def render_hosts_text_table(rows: List[Dict[str, str]]) -> str:
-    headers = ["Host", "IP", "RSSI", "Router/AP (parent MAC)"]
+    headers = ["Host Name", "Device Brand", "IP", "MAC", "Parent MAC", "Interface Type"]
     if not rows:
         return "No devices.\n"
 
-    w0 = max(len(headers[0]), *(len(r["host"]) for r in rows))
-    w1 = max(len(headers[1]), *(len(r["ip"]) for r in rows))
-    w2 = max(len(headers[2]), *(len(r["rssi"]) for r in rows))
-    w3 = max(len(headers[3]), *(len(r["parent_router_mac"]) for r in rows))
+    # Define reasonable maximum column widths to prevent distortion while ensuring headers fit
+    max_widths = [25, 15, 15, 17, 17, 15]  # Maximum widths for each column
+    
+    # Calculate actual width for each column, ensuring headers fit and respecting max widths
+    w0 = min(max(len(headers[0]), max(len(r["host"]) for r in rows)), max_widths[0])
+    w1 = min(max(len(headers[1]), max(len(r["dev_brands"]) for r in rows)), max_widths[1])
+    w2 = min(max(len(headers[2]), max(len(r["ip"]) for r in rows)), max_widths[2])
+    w3 = min(max(len(headers[3]), max(len(r["mac"]) for r in rows)), max_widths[3])
+    w4 = min(max(len(headers[4]), max(len(r["parent_router_mac"]) for r in rows)), max_widths[4])
+    w5 = min(max(len(headers[5]), max(len(r["interface_type"]) for r in rows)), max_widths[5])
+
+    # Ensure minimum width to fit headers
+    w0 = max(w0, len(headers[0]))
+    w1 = max(w1, len(headers[1]))
+    w2 = max(w2, len(headers[2]))
+    w3 = max(w3, len(headers[3]))
+    w4 = max(w4, len(headers[4]))
+    w5 = max(w5, len(headers[5]))
+
+    def truncate_cell(text: str, width: int) -> str:
+        if len(text) <= width:
+            return text.ljust(width)
+        return (text[:width-3] + "...").ljust(width)
 
     def line() -> str:
-        return f"+-{'-' * w0}-+-{'-' * w1}-+-{'-' * w2}-+-{'-' * w3}-+"
+        return f"+-{'-' * w0}-+-{'-' * w1}-+-{'-' * w2}-+-{'-' * w3}-+-{'-' * w4}-+-{'-' * w5}-+"
 
     out = []
     out.append(line())
     out.append(
-        f"| {headers[0].ljust(w0)} | {headers[1].ljust(w1)} | {headers[2].ljust(w2)} | {headers[3].ljust(w3)} |"
+        f"| {truncate_cell(headers[0], w0)} | {truncate_cell(headers[1], w1)} | {truncate_cell(headers[2], w2)} | {truncate_cell(headers[3], w3)} | {truncate_cell(headers[4], w4)} | {truncate_cell(headers[5], w5)} |"
     )
     out.append(line())
     for r in rows:
         out.append(
-            f"| {r['host'].ljust(w0)} | {r['ip'].ljust(w1)} | {r['rssi'].ljust(w2)} | {r['parent_router_mac'].ljust(w3)} |"
+            f"| {truncate_cell(r['host'], w0)} | {truncate_cell(r['dev_brands'], w1)} | {truncate_cell(r['ip'], w2)} | {truncate_cell(r['mac'], w3)} | {truncate_cell(r['parent_router_mac'], w4)} | {truncate_cell(r['interface_type'], w5)} |"
         )
     out.append(line())
     out.append("")
     return "\n".join(out)
+
+
+def render_hosts_html_table(rows: List[Dict[str, str]], title: str) -> str:
+    tr = []
+    for r in rows:
+        tr.append(
+            "<tr>"
+            f"<td>{escape(r['host'])}</td>"
+            f"<td>{escape(r['dev_brands'])}</td>"
+            f"<td>{escape(r['ip'])}</td>"
+            f"<td>{escape(r['mac'])}</td>"
+            f"<td>{escape(r['parent_router_mac'])}</td>"
+            f"<td>{escape(r['interface_type'])}</td>"
+            "</tr>"
+        )
+    trs = "\n".join(tr)
+
+    tbody_content = trs if trs else "<tr><td colspan='6'>No devices.</td></tr>"
+    
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>{escape(title)}</title>
+<style>
+  :root {{ color-scheme: light dark; }}
+  body {{ font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; margin: 16px; }}
+  h1 {{ font-size: 18px; margin: 0 0 12px; }}
+  table {{ border-collapse: collapse; width: 100%; max-width: 1100px; }}
+  th, td {{ border: 1px solid rgba(127,127,127,.35); padding: 8px 10px; text-align: left; }}
+  th {{ background: rgba(127,127,127,.12); }}
+  code {{ font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace; }}
+  @media (max-width: 768px) {{
+    table {{ font-size: 14px; }}
+    th, td {{ padding: 6px 8px; }}
+  }}
+</style>
+</head>
+<body>
+  <h1>{escape(title)}</h1>
+  <table>
+    <thead>
+      <tr>
+        <th>Host Name</th>
+        <th>Device Brand</th>
+        <th>IP</th>
+        <th>MAC</th>
+        <th>Parent MAC</th>
+        <th>Interface Type</th>
+      </tr>
+    </thead>
+    <tbody>
+      {tbody_content}
+    </tbody>
+  </table>
+</body>
+</html>
+"""
 
 
 # ----------------------------
@@ -400,6 +482,24 @@ def cmd_hosts_table(router: HuaweiRouter, args: argparse.Namespace) -> int:
     if args.format == "json":
         payload = {"router": args.router, "count": len(rows), "rows": rows}
         print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.format == "html":
+        title = f"Huawei Hosts Table — {args.router}"
+        html_output = render_hosts_html_table(rows, title)
+        # Force UTF-8 output regardless of console support
+        import sys
+        import os
+        
+        # On Windows, force UTF-8 encoding
+        if sys.platform.startswith('win'):
+            os.environ['PYTHONIOENCODING'] = 'utf-8'
+            if hasattr(sys.stdout, 'reconfigure'):
+                sys.stdout.reconfigure(encoding='utf-8')
+        
+        # Encode and print the output safely
+        encoded_output = html_output.encode('utf-8', errors='replace').decode('utf-8')
+        print(encoded_output)
         return 0
 
     print(render_hosts_text_table(rows), end="")
@@ -640,7 +740,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("-f", "--format", choices=["text", "json", "html"], default="text", help="Output format")
 
     s = sub.add_parser("hosts_table", help="Print hosts from /api/system/HostInfo as table")
-    s.add_argument("-f", "--format", choices=["text", "json"], default="text", help="Output format")
+    s.add_argument("-f", "--format", choices=["text", "json", "html"], default="text", help="Output format")
     s.add_argument("--no-topology", action="store_true", help="Do not query topology to infer parent router/AP")
 
     s = sub.add_parser("list_mac_filters", help="List MAC filters (blacklist/whitelist) for 2.4G and 5G")
