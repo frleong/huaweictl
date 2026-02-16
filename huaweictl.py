@@ -40,10 +40,32 @@ import argparse
 import json
 import os
 import sys
+from datetime import datetime
 from html import escape
 from typing import Any, Dict, Iterable, List
 
 from huaweirouter import HuaweiRouter, HuaweiRouterError
+
+
+# ----------------------------
+# Nagios status output helper
+# ----------------------------
+
+def nagios_status(status: str, message: str, host: str) -> str:
+    """
+    Format status output with standardized Nagios format.
+    Includes: status, host, datetime (UTC), and message.
+    
+    Args:
+        status: "OK" or "WARN"
+        message: The status message
+        host: The checked host (router hostname/IP)
+    
+    Returns:
+        Formatted status string with host and datetime
+    """
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    return f"{status}: [{host}] [{timestamp}] {message}"
 
 
 def env_default(name: str, default: str = "") -> str:
@@ -396,13 +418,13 @@ def render_mac_filters_text(bands: List[Dict[str, Any]]) -> str:
 # ----------------------------
 # Commands
 # ----------------------------
-def cmd_get_dbho(router: HuaweiRouter, _args: argparse.Namespace) -> int:
+def cmd_get_dbho(router: HuaweiRouter, args: argparse.Namespace) -> int:
     try:
         obj = router.get_dbho()
         print(json.dumps(obj, ensure_ascii=False, indent=2))
         return 0
     except Exception as e:
-        print(f"WARN: failed to get DBHO: {e}", file=sys.stderr)
+        print(nagios_status("WARN", f"failed to get DBHO: {e}", args.router), file=sys.stderr)
         return 1
 
 def cmd_set_dbho(router: HuaweiRouter, args: argparse.Namespace) -> int:
@@ -416,10 +438,10 @@ def cmd_set_dbho(router: HuaweiRouter, args: argparse.Namespace) -> int:
             raise ValueError("enable must be true/false/1/0/yes/no/on/off")
 
         router.set_dbho(enable)
-        print(f"OK: DbhoEnable set to {enable}")
+        print(nagios_status("OK", f"DbhoEnable set to {enable}", args.router))
         return 0
     except Exception as e:
-        print(f"WARN: failed to set DBHO: {e}", file=sys.stderr)
+        print(nagios_status("WARN", f"failed to set DBHO: {e}", args.router), file=sys.stderr)
         return 1
 
 
@@ -427,171 +449,210 @@ def cmd_wait_wifi_sync(router: HuaweiRouter, args: argparse.Namespace) -> int:
     try:
         ok = router.wait_wifi_sync(timeout=args.timeout, interval=args.interval)
         if ok:
-            print("OK: WiFi sync completed (WifisyncStatus=true)")
+            print(nagios_status("OK", "WiFi sync completed (WifisyncStatus=true)", args.router))
             return 0
-        print("WARN: WiFi sync timed out (still not synced)", file=sys.stderr)
+        print(nagios_status("WARN", "WiFi sync timed out (still not synced)", args.router), file=sys.stderr)
         return 1
     except Exception as e:
-        print(f"WARN: failed while waiting for WiFi sync: {e}", file=sys.stderr)
+        print(nagios_status("WARN", f"failed while waiting for WiFi sync: {e}", args.router), file=sys.stderr)
         return 1
 
-def cmd_get_topology(router: HuaweiRouter, _args: argparse.Namespace) -> int:
-    topo = router.get_topology()
-    print(json.dumps(topo, ensure_ascii=False))
-    return 0
+def cmd_get_topology(router: HuaweiRouter, args: argparse.Namespace) -> int:
+    try:
+        topo = router.get_topology()
+        print(json.dumps(topo, ensure_ascii=False))
+        return 0
+    except Exception as e:
+        print(nagios_status("WARN", f"failed to get topology: {e}", args.router), file=sys.stderr)
+        return 1
 
 
 def cmd_topology_table(router: HuaweiRouter, args: argparse.Namespace) -> int:
-    topo = router.get_topology()
-    if not isinstance(topo, list) or not all(isinstance(x, dict) for x in topo):
-        print("WARN: topology response is not a list of objects", file=sys.stderr)
+    try:
+        topo = router.get_topology()
+        if not isinstance(topo, list) or not all(isinstance(x, dict) for x in topo):
+            print(nagios_status("WARN", "topology response is not a list of objects", args.router), file=sys.stderr)
+            return 1
+
+        rows = topology_rows(topo)
+
+        fmt = args.format
+        if fmt == "json":
+            payload = {"router": args.router, "count": len(rows), "rows": rows}
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0
+
+        if fmt == "html":
+            title = f"Huawei Topology — {args.router}"
+            print(render_html_table(rows, title))
+            return 0
+
+        print(render_text_table(rows), end="")
+        return 0
+    except Exception as e:
+        print(nagios_status("WARN", f"failed to get topology table: {e}", args.router), file=sys.stderr)
         return 1
-
-    rows = topology_rows(topo)
-
-    fmt = args.format
-    if fmt == "json":
-        payload = {"router": args.router, "count": len(rows), "rows": rows}
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return 0
-
-    if fmt == "html":
-        title = f"Huawei Topology — {args.router}"
-        print(render_html_table(rows, title))
-        return 0
-
-    print(render_text_table(rows), end="")
-    return 0
 
 
 def cmd_hosts_table(router: HuaweiRouter, args: argparse.Namespace) -> int:
-    hosts = router.get_hosts_info()
+    try:
+        hosts = router.get_hosts_info()
 
-    mac_to_parent: Dict[str, str] = {}
-    if not args.no_topology:
-        topo = router.get_topology()
-        if isinstance(topo, list) and all(isinstance(x, dict) for x in topo):
-            trows = topology_rows(topo)
-            for tr in trows:
-                mac_to_parent[_mac_norm(tr.get("mac"))] = _s(tr.get("parent_router_mac"), "-")
-        else:
-            print("WARN: topology response is not a list of objects; parent router will be '-'", file=sys.stderr)
-
-    rows = hostinfo_rows(hosts, mac_to_parent)
-
-    if args.format == "json":
-        payload = {"router": args.router, "count": len(rows), "rows": rows}
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return 0
-
-    if args.format == "html":
-        title = f"Huawei Hosts Table — {args.router}"
-        html_output = render_hosts_html_table(rows, title)
-        # Force UTF-8 output regardless of console support
-        import sys
-        import os
-        
-        # On Windows, force UTF-8 encoding
-        if sys.platform.startswith('win'):
-            os.environ['PYTHONIOENCODING'] = 'utf-8'
-            if hasattr(sys.stdout, 'reconfigure'):
-                sys.stdout.reconfigure(encoding='utf-8')
-        
-        # Encode and print the output safely
-        encoded_output = html_output.encode('utf-8', errors='replace').decode('utf-8')
-        print(encoded_output)
-        return 0
-
-    print(render_hosts_text_table(rows), end="")
-    return 0
-
-
-def cmd_check_eth_ports(router: HuaweiRouter, _args: argparse.Namespace) -> int:
-    exit_code = 0
-    high_speed_ports = []
-    low_speed_ports = []
-    inactive_ports = []
-
-    eth = router.get_eth_negotiation()
-    if eth is not None:
-        ethlist = eth.get("ethintflist", [])
-        for port in ethlist:
-            status = port.get("Status")
-            speed = port.get("Speed")
-            name = port.get("PortName", "?")
-
-            if status == 1:
-                if isinstance(speed, (int, float)) and speed < 1000:
-                    low_speed_ports.append(name)
-                    exit_code = 1
+        mac_to_parent: Dict[str, str] = {}
+        if not args.no_topology:
+            try:
+                topo = router.get_topology()
+                if isinstance(topo, list) and all(isinstance(x, dict) for x in topo):
+                    trows = topology_rows(topo)
+                    for tr in trows:
+                        mac_to_parent[_mac_norm(tr.get("mac"))] = _s(tr.get("parent_router_mac"), "-")
                 else:
-                    high_speed_ports.append(name)
-            else:
-                inactive_ports.append(name)
+                    print(nagios_status("WARN", "topology response is not a list of objects; parent router will be '-'", args.router), file=sys.stderr)
+            except Exception as e:
+                print(nagios_status("WARN", f"topology query failed; parent router will be '-': {e}", args.router), file=sys.stderr)
 
-    if not inactive_ports:
-        inactive_ports = ["none"]
-    if not low_speed_ports:
-        low_speed_ports = ["none"]
-    if not high_speed_ports:
-        high_speed_ports = ["none"]
+        rows = hostinfo_rows(hosts, mac_to_parent)
 
-    prefix = "OK:" if exit_code == 0 else "WARN:"
-    print(
-        f"{prefix} High speed:{' '.join(high_speed_ports)} "
-        f"Low speed:{' '.join(low_speed_ports)} Inactive:{' '.join(inactive_ports)}"
-    )
-    return exit_code
+        if args.format == "json":
+            payload = {"router": args.router, "count": len(rows), "rows": rows}
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.format == "html":
+            title = f"Huawei Hosts Table — {args.router}"
+            html_output = render_hosts_html_table(rows, title)
+            # Force UTF-8 output regardless of console support
+            import sys
+            import os
+            
+            # On Windows, force UTF-8 encoding
+            if sys.platform.startswith('win'):
+                os.environ['PYTHONIOENCODING'] = 'utf-8'
+                if hasattr(sys.stdout, 'reconfigure'):
+                    sys.stdout.reconfigure(encoding='utf-8')
+            
+            # Encode and print the output safely
+            encoded_output = html_output.encode('utf-8', errors='replace').decode('utf-8')
+            print(encoded_output)
+            return 0
+
+        print(render_hosts_text_table(rows), end="")
+        return 0
+    except Exception as e:
+        print(nagios_status("WARN", f"failed to get hosts table: {e}", args.router), file=sys.stderr)
+        return 1
+
+
+def cmd_check_eth_ports(router: HuaweiRouter, args: argparse.Namespace) -> int:
+    try:
+        exit_code = 0
+        high_speed_ports = []
+        low_speed_ports = []
+        inactive_ports = []
+
+        eth = router.get_eth_negotiation()
+        if eth is not None:
+            ethlist = eth.get("ethintflist", [])
+            for port in ethlist:
+                status = port.get("Status")
+                speed = port.get("Speed")
+                name = port.get("PortName", "?")
+
+                if status == 1:
+                    if isinstance(speed, (int, float)) and speed < 1000:
+                        low_speed_ports.append(name)
+                        exit_code = 1
+                    else:
+                        high_speed_ports.append(name)
+                else:
+                    inactive_ports.append(name)
+
+        if not inactive_ports:
+            inactive_ports = ["none"]
+        if not low_speed_ports:
+            low_speed_ports = ["none"]
+        if not high_speed_ports:
+            high_speed_ports = ["none"]
+
+        status = "OK" if exit_code == 0 else "WARN"
+        message = (
+            f"High speed:{' '.join(high_speed_ports)} "
+            f"Low speed:{' '.join(low_speed_ports)} Inactive:{' '.join(inactive_ports)}"
+        )
+        print(nagios_status(status, message, args.router))
+        return exit_code
+    except Exception as e:
+        print(nagios_status("WARN", f"failed to check ethernet ports: {e}", args.router), file=sys.stderr)
+        return 1
 
 
 def cmd_check_repeater_signal(router: HuaweiRouter, args: argparse.Namespace) -> int:
-    threshold = args.threshold
-    state = router.get_repeater_state()
-    if not state or state.get("signal", "") == "":
-        print("OK: not a repeater")
+    try:
+        threshold = args.threshold
+        state = router.get_repeater_state()
+        if not state or state.get("signal", "") == "":
+            print(nagios_status("OK", "not a repeater", args.router))
+            return 0
+
+        signal = state.get("signal")
+        if isinstance(signal, (int, float)) and signal < threshold:
+            message = f"Repeater signal weak {signal}. Threshold={threshold}"
+            print(nagios_status("WARN", message, args.router))
+            return 1
+
+        message = f"Repeater signal normal {signal}. Threshold={threshold}"
+        print(nagios_status("OK", message, args.router))
         return 0
-
-    signal = state.get("signal")
-    if isinstance(signal, (int, float)) and signal < threshold:
-        print(f"WARN: Repeater signal weak {signal}. Threshold={threshold}")
+    except Exception as e:
+        print(nagios_status("WARN", f"failed to check repeater signal: {e}", args.router), file=sys.stderr)
         return 1
-
-    print(f"OK: Repeater signal normal {signal}. Threshold={threshold}")
-    return 0
 
 
 def cmd_check_repeater_radio(router: HuaweiRouter, args: argparse.Namespace) -> int:
-    desired = args.state
-    state = router.get_repeater_state()
-    if not state or state.get("signal", "") == "":
-        print("OK: not a repeater")
+    try:
+        desired = args.state
+        state = router.get_repeater_state()
+        if not state or state.get("signal", "") == "":
+            print(nagios_status("OK", "not a repeater", args.router))
+            return 0
+
+        actual = state.get("radio")
+        if actual != desired:
+            message = f"Repeater radio state not equals to {desired} (Actual={actual})"
+            print(nagios_status("WARN", message, args.router))
+            return 1
+
+        message = f"Repeater radio state = {desired}"
+        print(nagios_status("OK", message, args.router))
         return 0
-
-    actual = state.get("radio")
-    if actual != desired:
-        print(f"WARN: Repeater radio state not equals to {desired} (Actual={actual})")
+    except Exception as e:
+        print(nagios_status("WARN", f"failed to check repeater radio: {e}", args.router), file=sys.stderr)
         return 1
-
-    print(f"OK: Repeater radio state = {desired}")
-    return 0
 
 
 def cmd_check_repeater_ssid(router: HuaweiRouter, args: argparse.Namespace) -> int:
-    desired = args.ssid
-    state = router.get_repeater_state()
-    if not state:
-        print("WARN: failed to read repeater state")
-        return 1
+    try:
+        desired = args.ssid
+        state = router.get_repeater_state()
+        if not state:
+            print(nagios_status("WARN", "failed to read repeater state", args.router))
+            return 1
 
-    if state.get("Wlan24SSID") != desired:
-        print(f"WARN: Wlan24SSID not equals to {desired} - {state.get('Wlan24SSID')}")
-        return 1
-    if state.get("Wlan5SSID") != desired:
-        print(f"WARN: Wlan5SSID not equals to {desired} - {state.get('Wlan5SSID')}")
-        return 1
+        if state.get("Wlan24SSID") != desired:
+            message = f"Wlan24SSID not equals to {desired} - {state.get('Wlan24SSID')}"
+            print(nagios_status("WARN", message, args.router))
+            return 1
+        if state.get("Wlan5SSID") != desired:
+            message = f"Wlan5SSID not equals to {desired} - {state.get('Wlan5SSID')}"
+            print(nagios_status("WARN", message, args.router))
+            return 1
 
-    print(f"OK: SSID matches {desired}")
-    return 0
+        message = f"SSID matches {desired}"
+        print(nagios_status("OK", message, args.router))
+        return 0
+    except Exception as e:
+        print(nagios_status("WARN", f"failed to check repeater SSID: {e}", args.router), file=sys.stderr)
+        return 1
 
 
 # ----------------------------
@@ -615,7 +676,8 @@ def cmd_set_mac_filter(router: HuaweiRouter, args: argparse.Namespace) -> int:
                 remove=False,
             )
             action = "blacklisted" if args.policy == "black" else "whitelisted"
-            print(f"OK: {action} {args.host} {args.mac}@{args.router}")
+            message = f"{action} {args.host} {args.mac}@{args.router}"
+            print(nagios_status("OK", message, args.router))
             return 0
 
         if args.action == "remove":
@@ -627,19 +689,20 @@ def cmd_set_mac_filter(router: HuaweiRouter, args: argparse.Namespace) -> int:
                 remove=True,
             )
             action = "removed from blacklist" if args.policy == "black" else "removed from whitelist"
-            print(f"OK: {action} {args.mac}@{args.router}")
+            message = f"{action} {args.mac}@{args.router}"
+            print(nagios_status("OK", message, args.router))
             return 0
 
         if args.action == "clear":
             router.clear_mac_filters(which=args.which)
-            print(f"OK: cleared mac filters ({args.which})")
+            print(nagios_status("OK", f"cleared mac filters ({args.which})", args.router))
             return 0
 
-        print("WARN: unknown set_mac_filter action", file=sys.stderr)
+        print(nagios_status("WARN", "unknown set_mac_filter action", args.router), file=sys.stderr)
         return 1
 
     except Exception as e:
-        print(f"WARN: mac filter operation failed: {e}", file=sys.stderr)
+        print(nagios_status("WARN", f"mac filter operation failed: {e}", args.router), file=sys.stderr)
         return 1
 
 
@@ -647,7 +710,7 @@ def cmd_list_mac_filters(router: HuaweiRouter, args: argparse.Namespace) -> int:
     try:
         bands = router.list_mac_filters()
     except Exception as e:
-        print(f"WARN: failed to list mac filters: {e}", file=sys.stderr)
+        print(nagios_status("WARN", f"failed to list mac filters: {e}", args.router), file=sys.stderr)
         return 1
 
     if args.format == "json":
@@ -662,10 +725,10 @@ def cmd_list_mac_filters(router: HuaweiRouter, args: argparse.Namespace) -> int:
 def cmd_clear_mac_filters(router: HuaweiRouter, args: argparse.Namespace) -> int:
     try:
         router.clear_mac_filters(which=args.which)
-        print(f"OK: cleared mac filters ({args.which})")
+        print(nagios_status("OK", f"cleared mac filters ({args.which})", args.router))
         return 0
     except Exception as e:
-        print(f"WARN: failed to clear mac filters: {e}", file=sys.stderr)
+        print(nagios_status("WARN", f"failed to clear mac filters: {e}", args.router), file=sys.stderr)
         return 1
 
 
@@ -686,13 +749,13 @@ def cmd_set_radio(router: HuaweiRouter, args: argparse.Namespace) -> int:
             init_enable_2g=parse_bool_flag(args.init_enable_2g),
             init_enable_5g=parse_bool_flag(args.init_enable_5g),
         )
-        print("OK: radio settings applied")
+        print(nagios_status("OK", "radio settings applied", args.router))
         return 0
     except Exception as e:
-        print(f"WARN: failed to set radio: {e}")
+        print(nagios_status("WARN", f"failed to set radio: {e}", args.router))
         return 1
 
-def cmd_get_ssid(router: HuaweiRouter, _args: argparse.Namespace) -> int:
+def cmd_get_ssid(router: HuaweiRouter, args: argparse.Namespace) -> int:
     try:
         state = router.get_repeater_state()
     
@@ -704,7 +767,7 @@ def cmd_get_ssid(router: HuaweiRouter, _args: argparse.Namespace) -> int:
         return 0
 
     except Exception as e:
-        print(f"WARN: failed to get SSID: {e}", file=sys.stderr)
+        print(nagios_status("WARN", f"failed to get SSID: {e}", args.router), file=sys.stderr)
         return 1
 
 def cmd_set_ssid(router: HuaweiRouter, args: argparse.Namespace) -> int:
@@ -715,10 +778,10 @@ def cmd_set_ssid(router: HuaweiRouter, args: argparse.Namespace) -> int:
             channel_5g=args.channel_5g,
             username=args.user,
         )
-        print(f"OK: SSID set to {args.ssid}")
+        print(nagios_status("OK", f"SSID set to {args.ssid}", args.router))
         return 0
     except Exception as e:
-        print(f"WARN: failed to set SSID: {e}")
+        print(nagios_status("WARN", f"failed to set SSID: {e}", args.router))
         return 1
 
 
@@ -806,7 +869,7 @@ def main() -> int:
     args = build_parser().parse_args()
 
     if not args.password:
-        print("WARN: password is empty. Provide --password or set HUAWEI_PASS.", file=sys.stderr)
+        print(nagios_status("WARN", "password is empty. Provide --password or set HUAWEI_PASS.", args.router), file=sys.stderr)
         return 1
 
     router = HuaweiRouter(
@@ -820,10 +883,10 @@ def main() -> int:
     try:
         router.login(args.user, args.password)
     except HuaweiRouterError as e:
-        print(f"WARN: login failed: {e}")
+        print(nagios_status("WARN", f"login failed: {e}", args.router))
         return 1
     except Exception as e:
-        print(f"WARN: unexpected error during login: {e}")
+        print(nagios_status("WARN", f"unexpected error during login: {e}", args.router))
         return 1
 
     try:
@@ -861,10 +924,10 @@ def main() -> int:
             return cmd_wait_wifi_sync(router, args)
         
     except HuaweiRouterError as e:
-        print(f"WARN: API error: {e}")
+        print(nagios_status("WARN", f"API error: {e}", args.router))
         return 1
 
-    print("WARN: unknown command")
+    print(nagios_status("WARN", "unknown command", args.router))
     return 1
 
 
