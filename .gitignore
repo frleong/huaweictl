@@ -1,4 +1,4 @@
-__pycache__/huaweirouter.cpython-311.pyc
+__pycache__/
 old/huaweictl-old.py
 old/huaweirouter-old.py
 blacklist-har.txt
@@ -6,4 +6,3 @@ HostInfo.txt
 host_info.html
 hostinfo.html
 HostInfo2.txt
-__pycache__/huaweictl.cpython-311.pyc
