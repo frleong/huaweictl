@@ -17,6 +17,12 @@ MAC filter note (important for your firmware):
   Otherwise the router may return 200 but silently ignore the update.
 
 This version ALWAYS POSTS the GUI dict schema for MAC filters.
+
+WLAN radio note:
+- POST /api/ntwk/wlanradio may require the full payload including:
+    Enable2G, Enable5G, InitEnable2G, InitEnable5G, PowerMode, WLANMode
+- Some firmwares also expect ConfigTool="PC"
+- After changing radio flags, this client verifies success by reading back GET /api/ntwk/wlanradio
 """
 
 from __future__ import annotations
@@ -553,10 +559,56 @@ class HuaweiRouter:
             "InitEnable5G": current.get("InitEnable5G") if init_enable_5g is None else init_enable_5g,
             "PowerMode": current.get("PowerMode") if power_mode is None else power_mode,
             "WLANMode": current.get("WLANMode") if wlan_mode is None else wlan_mode,
+            "ConfigTool": "PC",
         }
 
         self._post_json("/api/ntwk/wlanradio", data)
+
+        verify = self.get_wlan_radio()
+
+        if enable_2g is not None and verify.get("Enable2G") != enable_2g:
+            raise HuaweiRouterError(
+                f"Enable2G verification failed: requested={enable_2g}, actual={verify.get('Enable2G')}, response={verify}"
+            )
+        if enable_5g is not None and verify.get("Enable5G") != enable_5g:
+            raise HuaweiRouterError(
+                f"Enable5G verification failed: requested={enable_5g}, actual={verify.get('Enable5G')}, response={verify}"
+            )
+        if init_enable_2g is not None and verify.get("InitEnable2G") != init_enable_2g:
+            raise HuaweiRouterError(
+                f"InitEnable2G verification failed: requested={init_enable_2g}, actual={verify.get('InitEnable2G')}, response={verify}"
+            )
+        if init_enable_5g is not None and verify.get("InitEnable5G") != init_enable_5g:
+            raise HuaweiRouterError(
+                f"InitEnable5G verification failed: requested={init_enable_5g}, actual={verify.get('InitEnable5G')}, response={verify}"
+            )
+
+        if power_mode is not None and verify.get("PowerMode") != power_mode:
+            raise HuaweiRouterError(
+                f"PowerMode verification failed: requested={power_mode}, actual={verify.get('PowerMode')}, response={verify}"
+            )
+        if wlan_mode is not None and verify.get("WLANMode") != wlan_mode:
+            raise HuaweiRouterError(
+                f"WLANMode verification failed: requested={wlan_mode}, actual={verify.get('WLANMode')}, response={verify}"
+            )
+
         return True
+
+    def set_enable2g(self, enable: bool) -> bool:
+        """
+        Wrapper for set_radio_mode to avoid code duplication.
+        """
+        if not isinstance(enable, bool):
+            raise TypeError("enable must be bool")
+        return self.set_radio_mode(enable_2g=enable)
+
+    def set_enable5g(self, enable: bool) -> bool:
+        """
+        Wrapper for set_radio_mode to avoid code duplication.
+        """
+        if not isinstance(enable, bool):
+            raise TypeError("enable must be bool")
+        return self.set_radio_mode(enable_5g=enable)
 
     # ----------------------------
     # MAC filter (model + conversions)
@@ -809,7 +861,7 @@ class HuaweiRouter:
 
         self._post_json("/api/ntwk/WlanGuideBasic?type=notshowpassall", data)
         return True
-    
+
     # ----------------------------
     # Dual-band / DBHO (mesh steering / band steering)
     # ----------------------------
@@ -886,4 +938,3 @@ class HuaweiRouter:
                 return False
 
             time.sleep(float(interval))
-
