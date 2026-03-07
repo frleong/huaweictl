@@ -817,39 +817,87 @@ class HuaweiRouter:
         self,
         *,
         ssid: str,
-        channel_2g: int = 6,
-        channel_5g: int = 36,
+        channel_2g: Optional[int] = None,
+        channel_5g: Optional[int] = None,
         enable: bool = True,
         advertisement: int = 1,
         wmm: bool = True,
-        dbho_enable: bool = True,
-        sync_wifi_pwd: int = 1,
+        dbho_enable: Optional[bool] = None,
+        sync_wifi_pwd: int = 0,
         username: str = "admin",
     ) -> bool:
-        data = {
-            "action": "SsidSettings",
+        """
+        Set SSID for both 2.4G and 5G bands.
+
+        Safest approach: reads current settings first and preserves existing
+        WiFi password by NOT including wpakey in the request.
+
+        Args:
+            ssid: New SSID name for both bands
+            channel_2g: Channel for 2.4GHz (default: keep current)
+            channel_5g: Channel for 5GHz (default: keep current)
+            enable: Enable/disable the SSID
+            advertisement: SSID advertisement setting
+            wmm: WMM (WiFi Multimedia) enable
+            dbho_enable: Dual-band handover enable (default: keep current)
+            sync_wifi_pwd: Sync WiFi password flag (0=no sync, 1=sync)
+            username: Admin username
+
+        Returns:
+            True on success
+
+        Raises:
+            HuaweiRouterError: If the API request fails
+        """
+        # First, read current settings to preserve existing channel settings
+        current = self.get_router_settings(type_="notshowpassall")
+
+        # Extract current WifiConfig to get existing channel settings
+        wifi_config = current.get("WifiConfig", [])
+        config2g_current = {}
+        config5g_current = {}
+        for cfg in wifi_config:
+            if cfg.get("FrequencyBand") == "2.4GHz":
+                config2g_current = cfg
+            elif cfg.get("FrequencyBand") == "5GHz":
+                config5g_current = cfg
+
+        # Also preserve DbhoEnable if not explicitly set
+        if dbho_enable is None:
+            dbho_enable = current.get("DbhoEnable", True)
+
+        # Build config2g - use current channel if not specified (DO NOT include wpakey)
+        config2g_data = {
+            "ID": "InternetGatewayDevice.X_Config.Wifi.Radio.1.Ssid.1.",
+            "ssid": ssid,
+            "ssidenable": enable,
+            "beacontype": "11i",
+            "wpaencmode": "AES",
+            "notsetwebpassword": True,
+            "channel": int(channel_2g) if channel_2g is not None else int(config2g_current.get("Channel", 6) or 6),
+            "wmm": bool(wmm),
+            "advertisement": int(advertisement),
+        }
+
+        # Build config5g - use current channel if not specified (DO NOT include wpakey)
+        config5g_data = {
+            "ID": "InternetGatewayDevice.X_Config.Wifi.Radio.2.Ssid.1.",
+            "ssid": ssid,
+            "ssidenable": enable,
+            "beacontype": "11i",
+            "wpaencmode": "AES",
+            "channel": int(channel_5g) if channel_5g is not None else int(config5g_current.get("Channel", 36) or 36),
+            "wmm": bool(wmm),
+            "advertisement": int(advertisement),
+        }
+
+        # Build the full payload matching the browser capture format:
+        # {"data": {...}, "action": "...", "csrf": {...}}
+        # We use _request directly to avoid double-wrapping by _post_json
+        payload = {
             "data": {
-                "config2g": {
-                    "ID": "InternetGatewayDevice.X_Config.Wifi.Radio.1.Ssid.1.",
-                    "ssid": ssid,
-                    "ssidenable": enable,
-                    "beacontype": "11i",
-                    "wpaencmode": "AES",
-                    "notsetwebpassword": True,
-                    "channel": int(channel_2g),
-                    "wmm": bool(wmm),
-                    "advertisement": int(advertisement),
-                },
-                "config5g": {
-                    "ID": "InternetGatewayDevice.X_Config.Wifi.Radio.2.Ssid.1.",
-                    "ssid": ssid,
-                    "ssidenable": enable,
-                    "beacontype": "11i",
-                    "wpaencmode": "AES",
-                    "channel": int(channel_5g),
-                    "wmm": bool(wmm),
-                    "advertisement": int(advertisement),
-                },
+                "config2g": config2g_data,
+                "config5g": config5g_data,
                 "setGuestSsid": False,
                 "DbhoEnable": bool(dbho_enable),
                 "SyncWifiPwd": int(sync_wifi_pwd),
@@ -857,9 +905,17 @@ class HuaweiRouter:
                 "username": username,
                 "wifiCompatEnable": False,
             },
+            "action": "SsidSettings",
+            "csrf": {"csrf_param": self._csrf.param, "csrf_token": self._csrf.token},
         }
 
-        self._post_json("/api/ntwk/WlanGuideBasic?type=notshowpassall", data)
+        self._request(
+            "POST",
+            "/api/ntwk/WlanGuideBasic?type=notshowpassall",
+            json_body=payload,
+            expect_json=True,
+            check_error=True,
+        )
         return True
 
     # ----------------------------

@@ -103,8 +103,9 @@ python huaweictl.py 192.168.3.1 --password secret set_enable5g true
 # Get radio settings
 python huaweictl.py 192.168.3.1 --password secret get_radio
 
-# Set SSID for both bands
-python huaweictl.py 192.168.3.1 --password secret set_ssid "MyNetwork" --channel-2g 6 --channel-5g 36
+# Set SSID for both bands (preserves existing WiFi password)
+python huaweictl.py 192.168.3.1 --password secret set_ssid "MyNetwork"
+python huaweictl.py 192.168.3.1 --password secret set_ssid "MyNetwork" --channel-2g 11 --channel-5g 36
 
 # Wait for WiFi sync (timeout 120s)
 python huaweictl.py 192.168.3.1 --password secret wait_wifi_sync --timeout 120
@@ -188,7 +189,7 @@ HuaweiRouter(
 - [`set_enable2g(enable)`](huaweirouter.py:597): Toggle 2.4GHz radio
 - [`set_enable5g(enable)`](huaweirouter.py:605): Toggle 5GHz radio
 - [`get_ssid()`](huaweirouter.py:804): Get SSID settings
-- [`set_ssid(...)`](huaweirouter.py:816): Set SSID configuration
+- [`set_ssid(...)`](huaweirouter.py:816): Set SSID configuration (reads current settings first, preserves encrypted WiFi password)
 
 #### MAC Filtering
 

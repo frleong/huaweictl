@@ -839,10 +839,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("get_ssid", help="Get SSID settings as JSON")
 
-    s = sub.add_parser("set_ssid", help="Set SSID for both 2.4G and 5G")
+    s = sub.add_parser("set_ssid", help="Set SSID for both 2.4G and 5G (preserves existing WiFi password)")
     s.add_argument("ssid", help="New SSID")
-    s.add_argument("--channel-2g", type=int, default=6)
-    s.add_argument("--channel-5g", type=int, default=36)
+    s.add_argument("--channel-2g", type=int, default=None, help="2.4GHz channel (default: keep current)")
+    s.add_argument("--channel-5g", type=int, default=None, help="5GHz channel (default: keep current)")
 
     sub.add_parser("get_dbho", help="Get dual-band (DBHO) status")
 
