@@ -702,12 +702,19 @@ def cmd_set_radio(router: HuaweiRouter, args: argparse.Namespace) -> int:
             return None
         return _parse_bool_arg(v)
 
+    def parse_int_or_none(v):
+        if v is None:
+            return None
+        return int(v)
+
     try:
         router.set_radio_mode(
             enable_2g=parse_bool_flag(args.enable_2g),
             enable_5g=parse_bool_flag(args.enable_5g),
             init_enable_2g=parse_bool_flag(args.init_enable_2g),
             init_enable_5g=parse_bool_flag(args.init_enable_5g),
+            power_mode=parse_int_or_none(args.power_mode),
+            wlan_mode=parse_int_or_none(args.wlan_mode),
         )
         print(nagios_status("OK", "radio settings applied and verified", args.router))
         return 0
@@ -830,6 +837,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--enable-5g", dest="enable_5g", default=None, help="true/false")
     s.add_argument("--init-enable-2g", dest="init_enable_2g", default=None, help="true/false")
     s.add_argument("--init-enable-5g", dest="init_enable_5g", default=None, help="true/false")
+    s.add_argument("--power-mode", dest="power_mode", default=None, help="Power mode (integer)")
+    s.add_argument("--wlan-mode", dest="wlan_mode", default=None, help="WLAN mode (integer)")
 
     s = sub.add_parser("set_enable2g", help="Enable/disable 2.4GHz radio and verify by readback")
     s.add_argument("enable", help="true/false")
